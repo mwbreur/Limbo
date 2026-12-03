@@ -231,17 +231,26 @@ LIMBO_AVX2 float dot_q4_k_avx2(const uint8_t* src, const float* x, int n) {
             };
             float d1, m1, d2, m2;
             sm(is, d1, m1); sm(is + 1, d2, m2);
-            const __m256 vd1 = _mm256_set1_ps(d1), vm1 = _mm256_set1_ps(-m1);
-            const __m256 vd2 = _mm256_set1_ps(d2), vm2 = _mm256_set1_ps(-m2);
-            for (int h = 0; h < 2; ++h) {
-                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16 * h));
-                const __m128i lo = _mm_and_si128(bytes, m0f);
-                const __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), m0f);
-                a0 = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), vd1, vm1), _mm256_loadu_ps(xp + 16 * h), a0);
-                a1 = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), vd1, vm1), _mm256_loadu_ps(xp + 16 * h + 8), a1);
-                a0 = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), vd2, vm2), _mm256_loadu_ps(xp + 32 + 16 * h), a0);
-                a1 = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), vd2, vm2), _mm256_loadu_ps(xp + 32 + 16 * h + 8), a1);
-            }
+            // multiply then subtract, as store_dm16 does (one fused rounding would differ in the last bit), and the 64 elements in
+            // order, 0-15 and 16-31 (low nibbles) then 32-47 and 48-63 (high), so each accumulator takes its 8-wide chunks in the
+            // order dot_f32 does
+            const __m256 vd1 = _mm256_set1_ps(d1), vm1 = _mm256_set1_ps(m1);
+            const __m256 vd2 = _mm256_set1_ps(d2), vm2 = _mm256_set1_ps(m2);
+            const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+            const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16));
+            const __m128i l0 = _mm_and_si128(b0, m0f), l1 = _mm_and_si128(b1, m0f);
+            const __m128i h0 = _mm_and_si128(_mm_srli_epi16(b0, 4), m0f), h1 = _mm_and_si128(_mm_srli_epi16(b1, 4), m0f);
+#define LIMBO_Q4K_STEP(NIB, VD, VM, OFF, ACC) \
+    ACC = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_mul_ps(VD, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(NIB))), VM), _mm256_loadu_ps(xp + (OFF)), ACC)
+            LIMBO_Q4K_STEP(l0, vd1, vm1, 0, a0);
+            LIMBO_Q4K_STEP(_mm_srli_si128(l0, 8), vd1, vm1, 8, a1);
+            LIMBO_Q4K_STEP(l1, vd1, vm1, 16, a0);
+            LIMBO_Q4K_STEP(_mm_srli_si128(l1, 8), vd1, vm1, 24, a1);
+            LIMBO_Q4K_STEP(h0, vd2, vm2, 32, a0);
+            LIMBO_Q4K_STEP(_mm_srli_si128(h0, 8), vd2, vm2, 40, a1);
+            LIMBO_Q4K_STEP(h1, vd2, vm2, 48, a0);
+            LIMBO_Q4K_STEP(_mm_srli_si128(h1, 8), vd2, vm2, 56, a1);
+#undef LIMBO_Q4K_STEP
         }
     }
     return hsum(_mm256_add_ps(a0, a1));
