@@ -55,7 +55,7 @@ int main() {
         const char* name;
     };
     const Row kRows[] = {
-        {0, 1, "F32"},      {1, 1, "F16"},      {30, 1, "BF16"},   {8, 32, "Q8_0"},   {10, 256, "Q2_K"},
+        {0, 1, "F32"},      {1, 1, "F16"},      {30, 1, "BF16"},   {6, 32, "Q5_0"},   {8, 32, "Q8_0"},   {10, 256, "Q2_K"},
         {11, 256, "Q3_K"},  {12, 256, "Q4_K"},  {13, 256, "Q5_K"}, {14, 256, "Q6_K"}, {22, 256, "IQ2_S"},
         {21, 256, "IQ3_S"}, {23, 256, "IQ4_XS"}, {20, 32, "IQ4_NL"}, {42, 64, "Q2_0"},
         {16, 256, "IQ2_XXS"}, {17, 256, "IQ2_XS"}, {18, 256, "IQ3_XXS"}, {19, 256, "IQ1_S"}, {29, 256, "IQ1_M"},
@@ -84,6 +84,26 @@ int main() {
             if (out[size_t(j)] != want) ok = false;
         }
         CHECK(ok, "Q2_0 maps code 0,1,2,3 to -1,0,+1,+2 times d");
+    }
+
+    // ---- Q5_0: 5-bit signed (-16..+15) times d ------------------------------------------------
+    {
+        uint8_t blk[22] = {0};
+        put16(blk, f16_from_float(0.5f));
+        uint32_t qh = 0;
+        for (int j = 0; j < 16; ++j) {
+            const int v0 = j;          // 0..15 -> 5th bit 0 -> -16..-1
+            const int v1 = j + 16;     // 16..31 -> 5th bit 1 -> 0..+15
+            blk[6 + j] = uint8_t((v0 & 0x0F) | ((v1 & 0x0F) << 4));
+            qh |= (uint32_t(v0 >> 4) << j) | (uint32_t(v1 >> 4) << (j + 16));
+        }
+        std::memcpy(blk + 2, &qh, 4);
+        std::vector<float> out(32);
+        CHECK(limbo::quants::dequant_row(6, blk, out.data(), 32), "Q5_0 decodes");
+        bool ok = true;
+        for (int j = 0; j < 32; ++j)
+            if (std::fabs(out[size_t(j)] - 0.5f * float(j - 16)) > 1e-6f) ok = false;
+        CHECK(ok, "Q5_0 values match (q - 16) * d");
     }
 
     // ---- Q8_0: d times each int8 --------------------------------------------------------------

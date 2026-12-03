@@ -39,6 +39,22 @@ void deq_bf16(const uint8_t* src, float* dst, uint64_t n) {
 }
 
 // ---- Q8_0 --------------------------------------------------------------------------------------
+// ---- Q5_0 --------------------------------------------------------------------------------------
+void deq_q5_0(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t i = 0; i < n; i += 32, src += 22) {
+        const float d = scale_at(src);
+        uint32_t qh = 0;
+        std::memcpy(&qh, src + 2, 4);
+        const uint8_t* qs = src + 6;
+        for (int j = 0; j < 16; ++j) {
+            const int x0 = int((qs[j] & 0x0Fu) | (((qh >> j) & 1u) << 4)) - 16;
+            const int x1 = int((qs[j] >> 4) | (((qh >> (j + 16)) & 1u) << 4)) - 16;
+            dst[i + j] = d * float(x0);
+            dst[i + j + 16] = d * float(x1);
+        }
+    }
+}
+
 void deq_q8_0(const uint8_t* src, float* dst, uint64_t n) {
     for (uint64_t i = 0; i < n; i += 32, src += 34) {
         const float d = scale_at(src);
@@ -855,6 +871,7 @@ bool supported(uint32_t type) {
         case Type::F32:
         case Type::F16:
         case Type::BF16:
+        case Type::Q5_0:
         case Type::Q8_0:
         case Type::Q2_K:
         case Type::Q3_K:
@@ -908,6 +925,7 @@ bool dequant_row_ref(uint32_t type, const uint8_t* src, float* dst, uint64_t n) 
         case Type::F32: deq_f32(src, dst, n); return true;
         case Type::F16: deq_f16(src, dst, n); return true;
         case Type::BF16: deq_bf16(src, dst, n); return true;
+        case Type::Q5_0: deq_q5_0(src, dst, n); return true;
         case Type::Q8_0: deq_q8_0(src, dst, n); return true;
         case Type::Q2_K: deq_q2_K(src, dst, n); return true;
         case Type::Q3_K: deq_q3_K(src, dst, n); return true;
