@@ -268,9 +268,9 @@ void run_mask_case(const char* name, const Shape& s, uint32_t gu_type, uint32_t 
 // would compare equal to itself bit for bit and prove nothing.
 static void fill_blocks(std::vector<uint8_t>& v, uint32_t ty, uint64_t& rng) {
     for (uint8_t& b : v) { rng = rng * 6364136223846793005ull + 1442695040888963407ull; b = uint8_t(rng >> 40); }
-    const size_t bs = ty == uint32_t(limbo::Type::Q8_0) ? 34 : ty == uint32_t(limbo::Type::IQ4_XS) ? 136 : 144;
+    const size_t bs = ty == uint32_t(limbo::Type::Q8_0) ? 34 : ty == uint32_t(limbo::Type::Q5_0) ? 22 : ty == uint32_t(limbo::Type::MXFP4) ? 17 : ty == uint32_t(limbo::Type::IQ4_XS) ? 136 : 144;
     for (size_t o = 0; o + bs <= v.size(); o += bs) {
-        v[o + 1] &= 0x3f;
+        if (ty == uint32_t(limbo::Type::MXFP4)) v[o] = uint8_t(118 + (v[o] & 15)); else v[o + 1] &= 0x3f;
         if (ty == uint32_t(limbo::Type::Q4_K)) v[o + 3] &= 0x3f;
     }
 }
@@ -281,8 +281,10 @@ void test_fused_quant_dots() {
         static_cast<uint32_t>(limbo::Type::Q8_0),
         static_cast<uint32_t>(limbo::Type::IQ4_XS),
         static_cast<uint32_t>(limbo::Type::Q4_K),
+        static_cast<uint32_t>(limbo::Type::Q5_0),
+        static_cast<uint32_t>(limbo::Type::MXFP4),
     };
-    const char* names[] = {"Q8_0", "IQ4_XS", "Q4_K"};
+    const char* names[] = {"Q8_0", "IQ4_XS", "Q4_K", "Q5_0", "MXFP4"};
     const Shape sh{256, 32, 4, 2, 6.0f, 2.5f};   // the last two are the SwiGLU clamp and the routed scale: left 0 every output is 0
     std::vector<float> x(2 * 256);
     uint64_t rng = 0x123456789abcdef0ull;
@@ -292,7 +294,7 @@ void test_fused_quant_dots() {
     const int32_t ids1[2] = {1, 3}, ids2[4] = {1, 3, 1, 3};
     const float w1[2] = {0.6f, 0.4f}, w2[4] = {0.6f, 0.4f, 0.6f, 0.4f};
     HostMoe moe(2);
-    for (int ti = 0; ti < 3; ++ti) {
+    for (int ti = 0; ti < 5; ++ti) {
         const uint32_t ty = types[ti];
         const uint64_t rb_gu = limbo::type_bytes(ty, uint64_t(sh.n_embd));
         const uint64_t rb_dn = limbo::type_bytes(ty, uint64_t(sh.n_ff));

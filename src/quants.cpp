@@ -450,6 +450,28 @@ void deq_q2_0(const uint8_t* src, float* dst, uint64_t n) {
     }
 }
 
+// ---- MXFP4 -------------------------------------------------------------------------------------
+// OCP MXFP4 (32 elements in 17 bytes: 1 UE8M0 shared exponent + 16 nibble-packed E2M1 bytes).
+// kFp4Values holds the doubled E2M1 codebook, so the UE8M0 scale 2^(e - 127) is halved to 2^(e - 128).
+inline float ue8m0_to_f32_half(uint8_t e) {
+    if (e < 2) return e == 0 ? std::ldexp(1.0f, -128) : std::ldexp(1.0f, -127);
+    const uint32_t bits = uint32_t(e - 1) << 23;
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+void deq_mxfp4(const uint8_t* src, float* dst, uint64_t n) {
+    for (uint64_t b = 0; b < n; b += 32, src += 17) {
+        const float d = ue8m0_to_f32_half(src[0]);
+        const uint8_t* qs = src + 1;
+        for (int j = 0; j < 16; ++j) {
+            dst[b + j] = d * float(kFp4Values[qs[j] & 0xf]);
+            dst[b + j + 16] = d * float(kFp4Values[qs[j] >> 4]);
+        }
+    }
+}
+
 // ---- NVFP4 -------------------------------------------------------------------------------------
 // ggml_ue4m3_to_fp32 (ggml-impl.h): unsigned, 4 exponent bits with bias 7, 3 mantissa bits, and the
 // result is HALVED to match the doubled codebook. 0x00 and 0x7F decode to zero -- ggml's own quirk,
@@ -864,6 +886,21 @@ LIMBO_AVX2 void deq_iq4_xs_avx2(const uint8_t* src, float* dst, uint64_t n) {
     }
 }
 
+LIMBO_AVX2 void deq_mxfp4_avx2(const uint8_t* src, float* dst, uint64_t n) {
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kFp4Values));
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    for (uint64_t b = 0; b < n; b += 32, src += 17) {
+        const __m256 d = _mm256_set1_ps(ue8m0_to_f32_half(src[0]));
+        const __m128i qs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 1));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(qs, m0f));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qs, 4), m0f));
+        _mm256_storeu_ps(dst + b + 0, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo))));
+        _mm256_storeu_ps(dst + b + 8, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)))));
+        _mm256_storeu_ps(dst + b + 16, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi))));
+        _mm256_storeu_ps(dst + b + 24, _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)))));
+    }
+}
+
 }  // namespace
 
 bool supported(uint32_t type) {
@@ -888,6 +925,7 @@ bool supported(uint32_t type) {
         case Type::IQ4_XS:
         case Type::IQ4_NL:
         case Type::Q2_0:
+        case Type::MXFP4:
         case Type::NVFP4:
             return true;
         default:
@@ -914,6 +952,7 @@ bool dequant_row(uint32_t type, const uint8_t* src, float* dst, uint64_t n) {
             case Type::Q5_K: if (whole256) { deq_q5_k_avx2(src, dst, n); return true; } break;
             case Type::Q6_K: if (whole256) { deq_q6_k_avx2(src, dst, n); return true; } break;
             case Type::Q2_0: if (n % 64 == 0) { deq_q2_0_avx2(src, dst, n); return true; } break;
+            case Type::MXFP4: if (n % 32 == 0) { deq_mxfp4_avx2(src, dst, n); return true; } break;
             default: break;
         }
     }
@@ -942,6 +981,7 @@ bool dequant_row_ref(uint32_t type, const uint8_t* src, float* dst, uint64_t n) 
         case Type::IQ4_XS: deq_iq4_xs(src, dst, n); return true;
         case Type::IQ4_NL: deq_iq4_nl(src, dst, n); return true;
         case Type::Q2_0: deq_q2_0(src, dst, n); return true;
+        case Type::MXFP4: deq_mxfp4(src, dst, n); return true;
         case Type::NVFP4: deq_nvfp4(src, dst, n); return true;
         default: return false;
     }

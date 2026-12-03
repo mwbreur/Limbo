@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/cuda/gemv.cu — device GEMV for the rung-1 weight formats, in the GGUF block layout.
 //
 // Written from the layouts in include/limbo/quants.hpp and the decode math in src/quants.cpp (format facts,
@@ -40,6 +40,8 @@ constexpr uint32_t kIQ1_S = static_cast<uint32_t>(Type::IQ1_S);
 constexpr uint32_t kIQ1_M = static_cast<uint32_t>(Type::IQ1_M);
 constexpr uint32_t kIQ4_NL = static_cast<uint32_t>(Type::IQ4_NL);
 constexpr uint32_t kQ2_0 = static_cast<uint32_t>(Type::Q2_0);
+constexpr uint32_t kQ5_0 = static_cast<uint32_t>(Type::Q5_0);
+constexpr uint32_t kMXFP4 = static_cast<uint32_t>(Type::MXFP4);
 constexpr uint32_t kNVFP4 = static_cast<uint32_t>(Type::NVFP4);
 
 // Bytes of one 256-element super-block.
@@ -64,6 +66,8 @@ __host__ __device__ constexpr int sb_bytes(uint32_t t) {
         case kIQ1_M: return 56;
         case kIQ4_NL: return 8 * 18;  // eight 32-element blocks
         case kQ2_0: return 4 * 18;    // four 64-element blocks
+        case kQ5_0: return 8 * 22;    // eight 32-element blocks
+        case kMXFP4: return 8 * 17;   // eight 32-element blocks
         case kNVFP4: return 4 * 36;   // four 64-element blocks
         default: return 0;
     }
@@ -79,6 +83,11 @@ __device__ uint64_t d_iq2xs[512];
 __device__ uint32_t d_iq3xxs[256];
 __device__ uint64_t d_iq1s[2048];
 __device__ uint8_t d_ksigns[128];
+__device__ __forceinline__ float ue8m0_half_f(uint8_t e) {
+    if (e < 2) return __uint_as_float(e == 0 ? 0x00200000u : 0x00400000u);
+    return __uint_as_float(static_cast<uint32_t>(e - 1) << 23);
+}
+
 // NVFP4's halved UE4M3 scale decode (src/quants.cpp); the E2M1 codebook is decoded from its bits in
 // decode8 below (src/ggml_grids_ext.cpp's doubled table, exact in float).
 
@@ -372,6 +381,36 @@ __device__ __forceinline__ void decode8(const uint8_t* sb, int lane, float* w, c
         const uint8_t* qs = blk + 2 + (j0 >> 2);
 #pragma unroll
         for (int i = 0; i < 8; ++i) w[i] = static_cast<float>(static_cast<int>((qs[i >> 2] >> (2 * (i & 3))) & 3) - 1) * d;
+    } else if constexpr (T == kQ5_0) {
+        // { f16 d; u32 qh; u8 qs[16]; } per 32 elements: low nibbles 0..15, high nibbles 16..31, 5th bit in qh, bias -16.
+        const int b = lane >> 2, l4 = lane & 3;
+        const uint8_t* p = sb + b * 22;
+        const float d = h2f(p);
+        const uint32_t qh = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 8) |
+                            (static_cast<uint32_t>(p[4]) << 16) | (static_cast<uint32_t>(p[5]) << 24);
+        const uint8_t* qs = p + 6 + ((l4 & 1) ? 8 : 0);
+        const int sh = (l4 & 2) ? 4 : 0;
+        const int hsh = ((l4 & 2) ? 16 : 0) + ((l4 & 1) ? 8 : 0);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int q = static_cast<int>((qs[i] >> sh) & 0x0fu) | static_cast<int>(((qh >> (hsh + i)) & 1u) << 4);
+            w[i] = d * static_cast<float>(q - 16);
+        }
+    } else if constexpr (T == kMXFP4) {
+        // { u8 e; u8 qs[16]; } per 32 elements: one UE8M0 scale per 32, low nibbles = 0..15, high nibbles = 16..31.
+        const int b = lane >> 2, l4 = lane & 3;
+        const uint8_t* p = sb + b * 17;
+        const float d = ue8m0_half_f(p[0]);
+        const uint8_t* qs = p + 1 + ((l4 & 1) ? 8 : 0);
+        const int sh = (l4 & 2) ? 4 : 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t nib = (static_cast<uint32_t>(qs[i]) >> sh) & 15u;
+            const int m = int(nib & 7u), e2 = m >> 1, m1 = m & 1;
+            const int mag = e2 ? ((2 + m1) << (e2 - 1)) : m1;
+            const float v = __int2float_rn(mag);
+            w[i] = d * __uint_as_float(__float_as_uint(v) ^ (nib & 8u ? 0x80000000u : 0u));
+        }
     } else if constexpr (T == kNVFP4) {
         // { u8 d[4]; u8 qs[32]; } per 64 elements: one UE4M3 scale per 16, nibbles columnar (src/quants.cpp).
         // A lane's 8 elements are one 16-element sub-block's bytes 0..7 -- low nibbles on even lanes, high
@@ -1063,6 +1102,8 @@ bool staged_cols(uint32_t type, const GemvArgs& a, int C, cudaStream_t s) {
         case kIQ1_M: return launch_staged_cols<kIQ1_M>(a, C, s);
         case kIQ4_NL: return launch_staged_cols<kIQ4_NL>(a, C, s);
         case kQ2_0: return launch_staged_cols<kQ2_0>(a, C, s);
+        case kQ5_0: return launch_staged_cols<kQ5_0>(a, C, s);
+        case kMXFP4: return launch_staged_cols<kMXFP4>(a, C, s);
         case kNVFP4: return launch_staged_cols<kNVFP4>(a, C, s);
         default: return false;
     }
@@ -1089,6 +1130,8 @@ bool dispatch(uint32_t type, const GemvArgs& a, int n_slots, cudaStream_t s, int
         case kIQ1_M: return launch_gemv<kIQ1_M>(a, n_slots, n_z, s);
         case kIQ4_NL: return launch_gemv<kIQ4_NL>(a, n_slots, n_z, s);
         case kQ2_0: return launch_gemv<kQ2_0>(a, n_slots, n_z, s);
+        case kQ5_0: return launch_gemv<kQ5_0>(a, n_slots, n_z, s);
+        case kMXFP4: return launch_gemv<kMXFP4>(a, n_slots, n_z, s);
         case kNVFP4: return launch_gemv<kNVFP4>(a, n_slots, n_z, s);
         default: return false;
     }
@@ -1332,6 +1375,8 @@ bool embed_row(uint32_t type, const void* W, const int32_t* token, float* out, i
         case kIQ1_M: embed_kernel<kIQ1_M><<<g, 32, 0, s>>>(w, rb, token, out); break;
         case kIQ4_NL: embed_kernel<kIQ4_NL><<<g, 32, 0, s>>>(w, rb, token, out); break;
         case kQ2_0: embed_kernel<kQ2_0><<<g, 32, 0, s>>>(w, rb, token, out); break;
+        case kQ5_0: embed_kernel<kQ5_0><<<g, 32, 0, s>>>(w, rb, token, out); break;
+        case kMXFP4: embed_kernel<kMXFP4><<<g, 32, 0, s>>>(w, rb, token, out); break;
         case kNVFP4: embed_kernel<kNVFP4><<<g, 32, 0, s>>>(w, rb, token, out); break;
         default: return false;
     }
@@ -1363,6 +1408,8 @@ bool embed_rows(uint32_t type, const void* W, const int32_t* tokens, int T, floa
         case kIQ1_M: embed_rows_kernel<kIQ1_M><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
         case kIQ4_NL: embed_rows_kernel<kIQ4_NL><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
         case kQ2_0: embed_rows_kernel<kQ2_0><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
+        case kQ5_0: embed_rows_kernel<kQ5_0><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
+        case kMXFP4: embed_rows_kernel<kMXFP4><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
         case kNVFP4: embed_rows_kernel<kNVFP4><<<g, 32, 0, s>>>(w, rb, tokens, out, n_in); break;
         default: return false;
     }
