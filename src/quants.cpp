@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/quants.cpp — GGUF block formats to float, one function per format.
 //
 // Written from the layouts in include/limbo/quants.hpp and the bit-level meaning of each format (an

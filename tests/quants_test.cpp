@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/quants_test.cpp — the weight decoder's own invariants, without the oracle.
 //
 // The oracle comparison lives in tools/quant_parity (it links ggml). What belongs here is what can be
