@@ -1,4 +1,4 @@
-// Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
+// Copyright (c) 2026 ITERFORM, Michiel Breur (mwbreur). SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // src/ink_host_moe.cpp — Inkling-2's routed experts on the CPU (include/limbo/ink_host_moe.hpp).
 //
 // The work is three passes over what the router picked, each split into tasks a small persistent pool runs:
@@ -160,6 +160,112 @@ LIMBO_AVX2 float dot_nvfp4_avx2(const uint8_t* src, const float* x, int n) {
         }
     }
     return hsum(_mm256_add_ps(a0, a1));
+}
+
+
+inline float fp16_at(const uint8_t* p) {
+    uint16_t h = 0;
+    std::memcpy(&h, p, 2);
+    return limbo::quants::f16_to_f32(h);
+}
+
+// Fused AVX2 dot for Q8_0 (32 elems in 34 bytes: fp16 d + int8[32]). Bit-identical to dot_f32(deq_q8_0_avx2, x).
+LIMBO_AVX2 float dot_q8_0_avx2(const uint8_t* src, const float* x, int n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 32, src += 34) {
+        const __m256 d = _mm256_set1_ps(fp16_at(src));
+        const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2));
+        const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 18));
+        a0 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0))), _mm256_loadu_ps(x + i), a0);
+        a1 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8)))), _mm256_loadu_ps(x + i + 8), a1);
+        a0 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1))), _mm256_loadu_ps(x + i + 16), a0);
+        a1 = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8)))), _mm256_loadu_ps(x + i + 24), a1);
+    }
+    return hsum(_mm256_add_ps(a0, a1));
+}
+
+// Fused AVX2 dot for IQ4_XS (256 elems in 136 bytes). Bit-identical to dot_f32(deq_iq4_xs_avx2, x).
+LIMBO_AVX2 float dot_iq4_xs_avx2(const uint8_t* src, const float* x, int n) {
+    const __m128i lut = _mm_setr_epi8(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int b = 0; b < n; b += 256, src += 136) {
+        const float d = fp16_at(src);
+        uint16_t scales_h = 0;
+        std::memcpy(&scales_h, src + 2, 2);
+        const uint8_t* scales_l = src + 4;
+        const uint8_t* qs = src + 8;
+        const float* xp = x + b;
+        for (int ib = 0; ib < 8; ++ib, qs += 16, xp += 32) {
+            const int ls = int((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) | (int((scales_h >> (2 * ib)) & 3) << 4);
+            const __m256 dl = _mm256_set1_ps(d * float(ls - 32));
+            const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+            const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m0f));
+            const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+            a0 = _mm256_fmadd_ps(_mm256_mul_ps(dl, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo))), _mm256_loadu_ps(xp + 0), a0);
+            a1 = _mm256_fmadd_ps(_mm256_mul_ps(dl, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)))), _mm256_loadu_ps(xp + 8), a1);
+            a0 = _mm256_fmadd_ps(_mm256_mul_ps(dl, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi))), _mm256_loadu_ps(xp + 16), a0);
+            a1 = _mm256_fmadd_ps(_mm256_mul_ps(dl, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)))), _mm256_loadu_ps(xp + 24), a1);
+        }
+    }
+    return hsum(_mm256_add_ps(a0, a1));
+}
+
+// Fused AVX2 dot for Q4_K (256 elems in 144 bytes). Bit-identical to dot_f32(deq_q4_k_avx2, x).
+LIMBO_AVX2 float dot_q4_k_avx2(const uint8_t* src, const float* x, int n) {
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int b = 0; b < n; b += 256, src += 144) {
+        const float d = fp16_at(src);
+        const float dmin = fp16_at(src + 2);
+        const uint8_t* sc = src + 4;
+        const uint8_t* q = src + 16;
+        const float* xp = x + b;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64, q += 32, xp += 64, is += 2) {
+            auto sm = [&](int idx, float& dl, float& ml) {
+                uint8_t s_val, m_val;
+                if (idx < 4) { s_val = sc[idx] & 63; m_val = sc[idx + 4] & 63; }
+                else { s_val = (sc[idx + 4] & 0xF) | ((sc[idx - 4] >> 6) << 4); m_val = (sc[idx + 4] >> 4) | ((sc[idx] >> 6) << 4); }
+                dl = d * float(s_val); ml = dmin * float(m_val);
+            };
+            float d1, m1, d2, m2;
+            sm(is, d1, m1); sm(is + 1, d2, m2);
+            const __m256 vd1 = _mm256_set1_ps(d1), vm1 = _mm256_set1_ps(-m1);
+            const __m256 vd2 = _mm256_set1_ps(d2), vm2 = _mm256_set1_ps(-m2);
+            for (int h = 0; h < 2; ++h) {
+                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16 * h));
+                const __m128i lo = _mm_and_si128(bytes, m0f);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), m0f);
+                a0 = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), vd1, vm1), _mm256_loadu_ps(xp + 16 * h), a0);
+                a1 = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), vd1, vm1), _mm256_loadu_ps(xp + 16 * h + 8), a1);
+                a0 = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), vd2, vm2), _mm256_loadu_ps(xp + 32 + 16 * h), a0);
+                a1 = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), vd2, vm2), _mm256_loadu_ps(xp + 32 + 16 * h + 8), a1);
+            }
+        }
+    }
+    return hsum(_mm256_add_ps(a0, a1));
+}
+
+inline bool can_fuse_avx2(uint32_t type, int k) {
+    if (!have_avx2()) return false;
+    switch (static_cast<Type>(type)) {
+        case Type::NVFP4: return k % 64 == 0;
+        case Type::Q8_0: return k % 32 == 0;
+        case Type::IQ4_XS:
+        case Type::Q4_K: return k % 256 == 0;
+        default: return false;
+    }
+}
+
+inline float dot_fused_avx2(uint32_t type, const uint8_t* row, const float* x, int k) {
+    switch (static_cast<Type>(type)) {
+        case Type::NVFP4: return dot_nvfp4_avx2(row, x, k);
+        case Type::Q8_0: return dot_q8_0_avx2(row, x, k);
+        case Type::IQ4_XS: return dot_iq4_xs_avx2(row, x, k);
+        case Type::Q4_K: return dot_q4_k_avx2(row, x, k);
+        default: return 0.0f;
+    }
 }
 
 inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
@@ -336,12 +442,12 @@ bool HostMoe::run(const Shape& s, const LayerExperts& L, const float* x, int x_s
                                   const float* in, size_t in_stride_of_slot, bool in_is_x, float* o, size_t o_stride, int worker) {
         float* buf = P.rowbuf[size_t(worker)].data();
         const int s0 = P.start[size_t(ex)], s1 = P.start[size_t(ex) + 1];
-        const bool fuse = !bf && s1 - s0 == 1 && type == static_cast<uint32_t>(Type::NVFP4) && have_avx2() && k % 64 == 0;
+        const bool fuse = !bf && s1 - s0 == 1 && can_fuse_avx2(type, k);
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = base + uint64_t(r) * row_bytes;
             if (fuse) {
                 const float* v = in_is_x ? in + size_t(P.order[size_t(s0)] / nu) * size_t(x_stride) : in + size_t(s0) * in_stride_of_slot;
-                o[size_t(s0) * o_stride + size_t(r)] = dot_nvfp4_avx2(row, v, k);
+                o[size_t(s0) * o_stride + size_t(r)] = dot_fused_avx2(type, row, v, k);
                 continue;
             }
             const float* dec = nullptr;
