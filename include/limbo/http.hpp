@@ -40,6 +40,7 @@ struct ServerOptions {
     int write_timeout_ms = 30000;   // one blocked write
     size_t max_header_bytes = 64 * 1024;
     size_t max_body_bytes = 256u << 20;
+    size_t max_pending_connections = 256;  // incomplete requests held by next(); excess sockets are closed
 };
 
 class Server;
