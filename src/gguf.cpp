@@ -9,6 +9,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <limits>
+#include <unordered_set>
+
 #include "limbo/types.hpp"
 
 namespace limbo::gguf {
@@ -185,9 +188,14 @@ bool File::parse(std::string* err) {
     }
 
     tensors_.reserve(n_tensors);
+    std::unordered_set<std::string_view> tensor_names;
     for (uint64_t i = 0; i < n_tensors; ++i) {
         Tensor t;
         if (!c.str(t.name, "tensor name") || !c.get(t.n_dims, "tensor dims")) { *err = c.fail; return false; }
+        if (!tensor_names.insert(t.name).second) {
+            *err = "duplicate tensor name " + std::string(t.name);
+            return false;
+        }
         if (t.n_dims == 0 || t.n_dims > 4) { *err = "tensor " + std::string(t.name) + " has " + std::to_string(t.n_dims) + " dims"; return false; }
         for (uint32_t d = 0; d < t.n_dims; ++d) {
             uint64_t ne = 0;
@@ -195,10 +203,31 @@ bool File::parse(std::string* err) {
             if (ne == 0 || ne > (1ull << 40)) { *err = "tensor " + std::string(t.name) + " has a bad dimension"; return false; }
             t.ne[d] = static_cast<int64_t>(ne);
         }
+        // Validate the element count before calling n_elements(): its public return type is signed
+        // and a malformed shape must never overflow it while deriving the tensor's byte span.
+        uint64_t elements = 1;
+        for (uint32_t d = 0; d < t.n_dims; ++d) {
+            const uint64_t dim = static_cast<uint64_t>(t.ne[d]);
+            if (elements > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / dim) {
+                *err = "tensor " + std::string(t.name) + " element count overflows int64";
+                return false;
+            }
+            elements *= dim;
+        }
         if (!c.get(t.type, "tensor type") || !c.get(t.offset, "tensor offset")) { *err = c.fail; return false; }
-        if (!type_info(t.type)) { *err = "tensor " + std::string(t.name) + " has unknown type id " + std::to_string(t.type); return false; }
-        t.nbytes = type_bytes(t.type, static_cast<uint64_t>(t.n_elements()));
-        if (t.nbytes == 0) { *err = "tensor " + std::string(t.name) + ": row length is not a whole number of blocks"; return false; }
+        const TypeInfo* info = type_info(t.type);
+        if (!info) { *err = "tensor " + std::string(t.name) + " has unknown type id " + std::to_string(t.type); return false; }
+        if (elements % info->block_elems != 0) {
+            *err = "tensor " + std::string(t.name) + ": row length is not a whole number of blocks";
+            return false;
+        }
+        const uint64_t blocks = elements / info->block_elems;
+        if (blocks > std::numeric_limits<uint64_t>::max() / info->block_bytes) {
+            *err = "tensor " + std::string(t.name) + " byte size overflows uint64";
+            return false;
+        }
+        t.nbytes = type_bytes(t.type, elements);
+        if (t.nbytes == 0) { *err = "tensor " + std::string(t.name) + ": invalid tensor byte size"; return false; }
         if (t.offset % alignment_ != 0) { *err = "tensor " + std::string(t.name) + " is not aligned"; return false; }
         tensors_.push_back(t);
     }

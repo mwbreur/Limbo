@@ -7,8 +7,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 
 #include "limbo/jinja.hpp"
 
@@ -40,6 +42,7 @@ std::unique_ptr<File> File::open(const std::string& path, std::string* err) {
     for (int i = 7; i >= 0; --i) hn = hn << 8 | f->base_[i];
     if (hn > f->size_ - 8 || hn > (1ull << 28)) return fail("header length " + std::to_string(hn) + " does not fit the file");
     const uint64_t data0 = 8 + hn, data_n = f->size_ - data0;
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
     jinja::Value doc;
     std::string jerr;
     if (!jinja::json_parse(std::string_view(reinterpret_cast<const char*>(f->base_ + 8), size_t(hn)), &doc, &jerr)) return fail("header: " + jerr);
@@ -65,12 +68,25 @@ std::unique_ptr<File> File::open(const std::string& path, std::string* err) {
         const size_t eb = dtype_bytes(t.dtype);
         if (eb == 0) return fail("tensor " + kv.first + ": unknown dtype " + t.dtype);
         t.nbytes = uint64_t(e.i() - b.i());
-        double expect = double(eb);
-        for (int64_t d : t.shape) expect *= double(d);
-        if (expect != double(t.nbytes)) return fail("tensor " + kv.first + ": span does not match shape x dtype");
-        t.data = f->base_ + data0 + uint64_t(b.i());
+        uint64_t elements = 1;
+        for (int64_t d : t.shape) {
+            const uint64_t dim = static_cast<uint64_t>(d);
+            if (dim != 0 && elements > std::numeric_limits<uint64_t>::max() / dim)
+                return fail("tensor " + kv.first + ": shape element count overflows");
+            elements *= dim;
+        }
+        if (elements > std::numeric_limits<uint64_t>::max() / eb || elements * eb != t.nbytes)
+            return fail("tensor " + kv.first + ": span does not match shape x dtype");
+        const uint64_t begin = static_cast<uint64_t>(b.i());
+        const uint64_t end = static_cast<uint64_t>(e.i());
+        if (begin != end) spans.emplace_back(begin, end);
+        t.data = f->base_ + data0 + begin;
         f->tensors_.push_back(std::move(t));
     }
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i)
+        if (spans[i - 1].second > spans[i].first)
+            return fail("tensor data ranges overlap");
     return f;
 }
 

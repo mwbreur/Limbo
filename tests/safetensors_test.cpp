@@ -36,6 +36,9 @@ int main() {
     const std::string bad_span = R"({"w":{"dtype":"F32","shape":[2,3],"data_offsets":[0,20]}})";
     write_file(p, bad_span, data);
     CHECK(st::File::open(p, &err) == nullptr && err.find("span") != std::string::npos, "span != shape x dtype refused");
+    const std::string overlap = R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"b":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})";
+    write_file(p, overlap, data);
+    CHECK(st::File::open(p, &err) == nullptr && err.find("overlap") != std::string::npos, "overlapping tensor ranges refused");
     const std::string past = R"({"w":{"dtype":"F32","shape":[2,3],"data_offsets":[8,32]}})";
     write_file(p, past, data);
     CHECK(st::File::open(p, &err) == nullptr && err.find("outside") != std::string::npos, "offsets past the data refused");

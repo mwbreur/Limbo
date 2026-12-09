@@ -48,6 +48,8 @@ struct Opts {
     uint32_t alignment = 32;
     uint32_t t0_type = 0;  // F32
     uint64_t t0_ne0 = 4;   // row length
+    uint64_t t0_ne1 = 2;
+    bool duplicate_tensor_name = false;
     uint32_t t1_type = 2;  // Q4_0
     uint64_t t1_offset = 32;
     uint64_t t1_ne0 = 64;
@@ -79,12 +81,12 @@ Bytes build(const Opts& o) {
     w.str("blk.0.attn_q.weight");
     w.u32(2);         // n_dims
     w.u64(o.t0_ne0);  // ne[0]
-    w.u64(2);         // ne[1]
+    w.u64(o.t0_ne1);  // ne[1]
     w.u32(o.t0_type);
     w.u64(0);         // offset 0
 
     if (o.second_tensor) {
-        w.str("blk.0.ffn_down_exps.weight");
+        w.str(o.duplicate_tensor_name ? "blk.0.attn_q.weight" : "blk.0.ffn_down_exps.weight");
         w.u32(2);
         w.u64(o.t1_ne0);
         w.u64(2);
@@ -182,6 +184,9 @@ int main() {
     { Opts o; o.alignment = 24; must_refuse("align24.gguf", build(o), "not a power of two"); }
     { Opts o; o.t0_type = 999; must_refuse("badtype.gguf", build(o), "unknown type id"); }
     { Opts o; o.t0_type = 2; o.t0_ne0 = 30; must_refuse("partial.gguf", build(o), "whole number of blocks"); }
+    { Opts o; o.t0_ne0 = 1ull << 40; o.t0_ne1 = 1ull << 40; must_refuse("shape-overflow.gguf", build(o), "element count overflows"); }
+    { Opts o; o.t0_ne0 = 276131137; o.t0_ne1 = 16701072065ull; must_refuse("byte-overflow.gguf", build(o), "byte size overflows"); }
+    { Opts o; o.duplicate_tensor_name = true; must_refuse("duplicate-name.gguf", build(o), "duplicate tensor name"); }
     { Opts o; o.alignment = 16; o.t1_offset = 16; must_refuse("overlap.gguf", build(o), "overlaps"); }
     { Opts o; o.t1_offset = 1u << 20; must_refuse("past.gguf", build(o), "past the end of the file"); }
     { Opts o; o.truncate_to = 20; must_refuse("tiny.gguf", build(o), "too small"); }
