@@ -505,15 +505,9 @@ bool Server::next(Incoming* out, int timeout_ms) {
     const long long until = now_ms() + std::max(0, timeout_ms);
     std::vector<pollfd> p;
     for (;;) {
-        for (int k = 0; k < 64; ++k) {
-            const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            if (fd < 0) break;
-            if (silent_.size() >= opt_.max_pending_connections) {
-                ::close(fd);
-                continue;
-            }
-            silent_.emplace_back(fd, now_ms() + opt_.header_timeout_ms);
-        }
+        // Reap disconnected/expired silent sockets before enforcing the pending limit. Otherwise a
+        // just-closed client can occupy the last slot for one extra accept pass and cause a valid
+        // replacement connection to be dropped.
         for (size_t i = 0; i < silent_.size();) {
             const int fd = silent_[i].first;
             char c;
@@ -539,6 +533,15 @@ bool Server::next(Incoming* out, int timeout_ms) {
             out->request = std::move(req);
             out->conn = std::move(conn);
             return true;
+        }
+        for (int k = 0; k < 64; ++k) {
+            const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd < 0) break;
+            if (silent_.size() >= opt_.max_pending_connections) {
+                ::close(fd);
+                continue;
+            }
+            silent_.emplace_back(fd, now_ms() + opt_.header_timeout_ms);
         }
         const long long left = until - now_ms();
         if (left <= 0) return false;
