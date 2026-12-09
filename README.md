@@ -312,7 +312,7 @@ graph as one fixed launch sequence per token when every layer is resident. Detai
 | Quantization parity | 13/13 formats, 0 differences |
 | CPU step vs llama.cpp oracle | 49/50 positions agree |
 | Chat template vs Jinja2 | 32 fixtures, 76 interpreter cases |
-| CUDA kernel battery | 24 tests green |
+| CUDA kernel battery | 25 tests green |
 | CUDA GEMV vs CPU | Within 1e-5 of row sum |
 | CUDA GEMM vs GEMV | Bit-identical |
 | Prefill kernels vs saved logits | 0 of 248320 logits differ |
@@ -341,7 +341,7 @@ Correctness gates establish agreement within explicitly defined comparisons. The
 | `--draft-model FILE` | the zoo's, with `-hf` | DFlash2 or DSpark drafter |
 | `--draft-quant auto\|native\|q8\|bf16` | `auto` | drafter matrices on the card |
 | `--slots N` (`-np`, `--parallel`) | `1` | conversations served at once, sharing one K/V pool |
-| `--checkpoints N` | `max(8, 2 x slots)` | recurrent-state snapshots |
+| `--checkpoints N` | `8` | recurrent-state snapshots |
 | `--min-free-gb G` | weights + 1 GiB | minimum free GPU memory |
 | `--vram-reserve-mib M` | `256` | memory left free for the desktop |
 | `--threads N` | `6` | CPU threads |
