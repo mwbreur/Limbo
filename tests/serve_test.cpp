@@ -2962,6 +2962,22 @@ int main() {
             CHECK(at(json(got[5].body), {"timings", "slot"}).i() == 1, "queue: a pinned request waits for its slot");
             CHECK(request(r->port(), "GET", "/health").status == 200 && r->hf.n_bad_pos.load() == 0, "queue: a client that left while waiting does not disturb it");
         }
+        {  // overload is bounded and refused requests can be retried
+            auto r = rig(64, 4096, 3);
+            r->hf.sleep_us = 2000;
+            std::vector<Value> bodies;
+            for (int i = 0; i < 96; ++i) bodies.push_back(body(i, 30, 40, false));
+            const std::vector<Resp> got = at_once(r->port(), bodies);
+            int accepted = 0, refused = 0, invalid = 0;
+            for (const Resp& response : got) {
+                if (response.status == 200) ++accepted;
+                else if (response.status == 503 && response.header("retry-after") == "1") ++refused;
+                else ++invalid;
+            }
+            CHECK(accepted > 0 && refused > 0 && invalid == 0, "queue limit: overload returns retryable 503 while accepted requests finish");
+            CHECK(request(r->port(), "GET", "/health").status == 200 && r->hf.n_bad_pos.load() == 0,
+                  "queue limit: health endpoint and backend remain usable after overload");
+        }
         {  // a slot that is running cannot be erased
             auto r = rig(64, 4096, 2);
             r->hf.sleep_us = 2000;
