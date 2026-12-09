@@ -1595,11 +1595,12 @@ void Service::serve(http::Server& server, const std::atomic<bool>& stop) {
                     // can still exhaust host memory while all inference slots are busy.
                     constexpr size_t kMaxQueuedRequests = 64;
                     constexpr size_t kMaxQueuedBodyBytes = 256u << 20;
-                    size_t queued_body_bytes = 0;
-                    for (const auto& queued : queue_) queued_body_bytes += queued->rq.body.size();
+                    size_t retained_body_bytes = 0;
+                    for (const auto& running : jobs_) retained_body_bytes += running->rq.body.size();
+                    for (const auto& queued : queue_) retained_body_bytes += queued->rq.body.size();
                     const bool full = queue_.size() >= kMaxQueuedRequests ||
-                                      queued_body_bytes > kMaxQueuedBodyBytes ||
-                                      rq.body.size() > kMaxQueuedBodyBytes - queued_body_bytes;
+                                      retained_body_bytes > kMaxQueuedBodyBytes ||
+                                      rq.body.size() > kMaxQueuedBodyBytes - retained_body_bytes;
                     if (full) {
                         ++stats_.rejected;
                         in.conn->respond(503, "application/json",
