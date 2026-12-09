@@ -3017,9 +3017,9 @@ int main() {
         }
         {  // overload is bounded and refused requests can be retried
             auto r = rig(64, 4096, 3);
-            r->hf.sleep_us = 2000;
+            r->hf.sleep_us = 20000;
             std::vector<Value> bodies;
-            for (int i = 0; i < 96; ++i) bodies.push_back(body(i, 30, 40, false));
+            for (int i = 0; i < 128; ++i) bodies.push_back(body(i, 8, 40, false));
             const std::vector<Resp> got = at_once(r->port(), bodies);
             int accepted = 0, refused = 0, invalid = 0;
             for (const Resp& response : got) {
