@@ -204,6 +204,17 @@ bool read_request(int fd, const ServerOptions& opt, int header_timeout_ms, Reque
         req->headers.emplace_back(lower(ln.substr(0, c)), trim(ln.substr(c + 1)));
     }
 
+    // Ambiguous request framing is dangerous when this server sits behind a proxy. Do not let
+    // different HTTP parsers choose different Content-Length / Transfer-Encoding values.
+    size_t n_cl = 0, n_te = 0;
+    for (const auto& h : req->headers) {
+        if (h.first == "content-length") ++n_cl;
+        if (h.first == "transfer-encoding") ++n_te;
+    }
+    if (n_cl > 1) return fail(400, "duplicate content-length");
+    if (n_te > 1) return fail(400, "duplicate transfer-encoding");
+    if (n_cl && n_te) return fail(400, "content-length with transfer-encoding");
+
     const std::string* te = req->header("transfer-encoding");
     const std::string* cl = req->header("content-length");
     const std::string* ex = req->header("expect");
@@ -229,11 +240,16 @@ bool read_request(int fd, const ServerOptions& opt, int header_timeout_ms, Reque
                 else return fail(400, "bad chunk size");
                 n = n * 16 + size_t(v);
             }
-            if (n == 0) {  // trailers up to the blank line
+            if (n == 0) {  // trailers are ignored, but their aggregate size and count are bounded
+                size_t trailer_bytes = 0;
+                size_t trailer_count = 0;
                 for (;;) {
                     r = rd.line(&ln, body_deadline, 8192);
                     if (r != Rd::Ok) return rd_fail(r, true);
                     if (ln.empty()) break;
+                    trailer_bytes += ln.size() + 2;  // include CRLF
+                    if (++trailer_count > 64 || trailer_bytes > 16 * 1024)
+                        return fail(400, "chunk trailers too large");
                 }
                 break;
             }
