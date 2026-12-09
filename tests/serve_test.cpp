@@ -3021,17 +3021,19 @@ int main() {
             queue_cfg.max_pending_body_bytes = 1u << 20;
             auto r = std::make_unique<Rig>(int(mv.v.tokens.size()), mv.im_end, 64, 4096, 1,
                                            queue_cfg, tokenizer, *renderer, alpha, so);
-            r->hf.sleep_us = 20000;
-            const std::string first_body = json_str(body(0, 8, 40, false));
+            r->hf.sleep_us = 5000;
+            const std::string first_body = json_str(body(0, 200, 40, false));
             const std::string second_body = json_str(body(1, 8, 40, false));
             const std::string third_body = json_str(body(2, 8, 40, false));
             Resp first, second;
             std::thread first_thread([&] {
                 first = request(r->port(), "POST", "/v1/chat/completions", first_body);
             });
-            for (int attempt = 0; attempt < 500 && r->svc->stats().requests.load() < 1; ++attempt)
+            for (int attempt = 0; attempt < 500 &&
+                 (r->svc->stats().requests.load() < 1 || r->hf.n_forward.load() == 0); ++attempt)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            CHECK(r->svc->stats().requests.load() >= 1, "queue limit: first request reaches the service");
+            CHECK(r->svc->stats().requests.load() >= 1 && r->hf.n_forward.load() > 0,
+                  "queue limit: first request is admitted and decoding");
             std::thread second_thread([&] {
                 second = request(r->port(), "POST", "/v1/chat/completions", second_body);
             });
