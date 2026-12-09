@@ -3020,14 +3020,29 @@ int main() {
             r->hf.sleep_us = 20000;
             std::vector<Value> bodies;
             for (int i = 0; i < 128; ++i) bodies.push_back(body(i, 8, 40, false));
-            const std::vector<Resp> got = at_once(r->port(), bodies);
+            std::vector<Resp> got(bodies.size());
+            std::vector<std::thread> load;
+            // Fill the 64-request queue in one wave, then start a second wave while the first
+            // wave is still decoding. Keeping each wave within listen(64) avoids testing the
+            // kernel's connection backlog instead of the application queue limit.
+            for (size_t i = 0; i < 64; ++i)
+                load.emplace_back([&, i, b = json_str(bodies[i])] {
+                    got[i] = request(r->port(), "POST", "/v1/chat/completions", b);
+                });
+            for (int attempt = 0; attempt < 500 && r->svc->stats().requests.load() < 64; ++attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(r->svc->stats().requests.load() >= 64, "queue limit: first wave reaches the service");
+            for (size_t i = 64; i < bodies.size(); ++i)
+                load.emplace_back([&, i, b = json_str(bodies[i])] {
+                    got[i] = request(r->port(), "POST", "/v1/chat/completions", b);
+                });
+            for (std::thread& thread : load) thread.join();
             int accepted = 0, refused = 0, invalid = 0;
             for (const Resp& response : got) {
                 if (response.status == 200) ++accepted;
                 else if (response.status == 503 && response.header("retry-after") == "1") ++refused;
                 else ++invalid;
             }
-            std::printf("     queue limit: accepted=%d refused=%d invalid=%d\\n", accepted, refused, invalid);
             CHECK(accepted > 0 && refused > 0 && invalid == 0, "queue limit: overload returns retryable 503 while accepted requests finish");
             CHECK(request(r->port(), "GET", "/health").status == 200 && r->hf.n_bad_pos.load() == 0,
                   "queue limit: health endpoint and backend remain usable after overload");
