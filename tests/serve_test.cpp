@@ -714,6 +714,28 @@ int main() {
     so.header_timeout_ms = 400;
     so.body_timeout_ms = 2000;
     so.max_body_bytes = 1u << 20;
+    // next() must not retain an unbounded number of sockets that have not sent request headers.
+    {
+        limbo::http::ServerOptions capped = so;
+        capped.max_pending_connections = 1;
+        auto limited = limbo::http::Server::listen("127.0.0.1", 0, &err, capped);
+        CHECK(limited != nullptr, "http limits: a capped server binds");
+        if (limited) {
+            Sock idle, excess;
+            CHECK(idle.dial(limited->port()) && excess.dial(limited->port()), "http limits: two clients connect");
+            excess.send_all("GET /health HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n");
+            limbo::http::Server::Incoming incoming;
+            CHECK(!limited->next(&incoming, 100), "http limits: excess connection is closed while the pending cap is full");
+            ::close(std::exchange(idle.fd, -1));
+            Sock allowed;
+            CHECK(allowed.dial(limited->port()), "http limits: a new client connects after the silent client leaves");
+            allowed.send_all("GET /health HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n");
+            CHECK(limited->next(&incoming, 500) && incoming.request.path == "/health",
+                  "http limits: the listener accepts requests again after capacity is freed");
+            if (incoming.conn) incoming.conn->respond(200, "text/plain", "ok");
+        }
+    }
+
     auto server = limbo::http::Server::listen("127.0.0.1", 0, &err, so);
     CHECK(server != nullptr, "serve: the server binds an ephemeral port on 127.0.0.1");
     if (!server) return limbo::test::finish("serve");
@@ -1211,6 +1233,34 @@ int main() {
             s.send_all(std::string(h1) + "\r\n" + b.substr(0, half) + "\r\n" + h2 + "\r\n" + b.substr(half) + "\r\n0\r\n\r\n");
             const Resp r = read_response(s);
             CHECK(got100 && r.status == 200 && str_at(json(r.body), {"choices", "0", "message", "content"}) == "chunky", "framing: Expect: 100-continue and a chunked request body");
+        }
+        // Reject ambiguous framing before consuming any body bytes.
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\\r\\nContent-Length: 0\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n");
+            CHECK(read_response(s).status == 400, "framing: Content-Length and Transfer-Encoding together are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\\r\\nContent-Length: 0\\r\\nContent-Length: 1\\r\\n\\r\\n");
+            CHECK(read_response(s).status == 400, "framing: duplicate Content-Length headers are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\\r\\nTransfer-Encoding: chunked\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n");
+            CHECK(read_response(s).status == 400, "framing: duplicate Transfer-Encoding headers are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            std::string wire = "POST /v1/chat/completions HTTP/1.1\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n";
+            for (int i = 0; i < 65; ++i) wire += "X-Trailer: a\\r\\n";
+            wire += "\\r\\n";
+            s.send_all(wire);
+            CHECK(read_response(s).status == 400, "framing: excessive chunk trailer count is rejected");
         }
     }
 
