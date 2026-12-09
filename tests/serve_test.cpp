@@ -721,10 +721,13 @@ int main() {
         auto limited = limbo::http::Server::listen("127.0.0.1", 0, &err, capped);
         CHECK(limited != nullptr, "http limits: a capped server binds");
         if (limited) {
-            Sock idle, excess;
-            CHECK(idle.dial(limited->port()) && excess.dial(limited->port()), "http limits: two clients connect");
-            excess.send_all("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            Sock idle;
+            CHECK(idle.dial(limited->port()), "http limits: the first client connects");
             limbo::http::Server::Incoming incoming;
+            CHECK(!limited->next(&incoming, 50), "http limits: the silent client occupies the only pending slot");
+            Sock excess;
+            CHECK(excess.dial(limited->port()), "http limits: an excess client connects");
+            excess.send_all("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
             CHECK(!limited->next(&incoming, 100), "http limits: excess connection is closed while the pending cap is full");
             ::close(std::exchange(idle.fd, -1));
             Sock allowed;
