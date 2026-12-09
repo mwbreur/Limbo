@@ -3016,38 +3016,35 @@ int main() {
             CHECK(request(r->port(), "GET", "/health").status == 200 && r->hf.n_bad_pos.load() == 0, "queue: a client that left while waiting does not disturb it");
         }
         {  // overload is bounded and refused requests can be retried
-            auto r = rig(64, 4096, 3);
+            serve::Config queue_cfg = cfg;
+            queue_cfg.max_queued_requests = 1;
+            queue_cfg.max_pending_body_bytes = 1u << 20;
+            auto r = std::make_unique<Rig>(int(mv.v.tokens.size()), mv.im_end, 64, 4096, 1,
+                                           queue_cfg, tokenizer, *renderer, alpha, so);
             r->hf.sleep_us = 20000;
-            std::vector<Value> bodies;
-            for (int i = 0; i < 128; ++i) bodies.push_back(body(i, 8, 40, false));
-            std::vector<Resp> got(bodies.size());
-            std::vector<std::thread> load;
-            // Fill the 64-request queue in one wave, then start a second wave while the first
-            // wave is still decoding. Keeping each wave within listen(64) avoids testing the
-            // kernel's connection backlog instead of the application queue limit.
-            for (size_t i = 0; i < 64; ++i)
-                load.emplace_back([&, i, b = json_str(bodies[i])] {
-                    got[i] = request(r->port(), "POST", "/v1/chat/completions", b);
-                });
-            for (int attempt = 0; attempt < 500 && r->svc->stats().requests.load() < 64; ++attempt)
+            const std::string first_body = json_str(body(0, 8, 40, false));
+            const std::string second_body = json_str(body(1, 8, 40, false));
+            const std::string third_body = json_str(body(2, 8, 40, false));
+            Resp first, second;
+            std::thread first_thread([&] {
+                first = request(r->port(), "POST", "/v1/chat/completions", first_body);
+            });
+            for (int attempt = 0; attempt < 500 && r->svc->stats().requests.load() < 1; ++attempt)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            CHECK(r->svc->stats().requests.load() >= 64, "queue limit: first wave reaches the service");
-            for (size_t i = 64; i < bodies.size(); ++i)
-                load.emplace_back([&, i, b = json_str(bodies[i])] {
-                    got[i] = request(r->port(), "POST", "/v1/chat/completions", b);
-                });
-            for (std::thread& thread : load) thread.join();
-            int accepted = 0, refused = 0, invalid = 0;
-            for (const Resp& response : got) {
-                if (response.status == 200) ++accepted;
-                else if (response.status == 503 && response.header("retry-after") == "1") ++refused;
-                else ++invalid;
-            }
-            std::printf("     queue limit results: accepted=%d refused=%d invalid=%d\\n", accepted, refused, invalid);
-            for (size_t i = 0; i < got.size(); ++i)
-                if (got[i].status != 200 && got[i].status != 503)
-                    std::printf("     queue limit response[%zu]: status=%d ok=%d body=%s\\n", i, got[i].status, got[i].ok, got[i].body.substr(0, 100).c_str());
-            CHECK(accepted > 0 && refused > 0 && invalid == 0, "queue limit: overload returns retryable 503 while accepted requests finish");
+            CHECK(r->svc->stats().requests.load() >= 1, "queue limit: first request reaches the service");
+            std::thread second_thread([&] {
+                second = request(r->port(), "POST", "/v1/chat/completions", second_body);
+            });
+            for (int attempt = 0; attempt < 500 && r->svc->stats().requests.load() < 2; ++attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(r->svc->stats().requests.load() >= 2, "queue limit: one waiting request is admitted");
+            const Resp overflow = request(r->port(), "POST", "/v1/chat/completions", third_body);
+            first_thread.join();
+            second_thread.join();
+            CHECK(first.status == 200 && second.status == 200,
+                  "queue limit: active and queued requests complete");
+            CHECK(overflow.status == 503 && overflow.header("retry-after") == "1",
+                  "queue limit: excess request receives retryable 503");
             CHECK(request(r->port(), "GET", "/health").status == 200 && r->hf.n_bad_pos.load() == 0,
                   "queue limit: health endpoint and backend remain usable after overload");
         }
