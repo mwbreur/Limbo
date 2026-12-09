@@ -1589,9 +1589,26 @@ void Service::serve(http::Server& server, const std::atomic<bool>& stop) {
             const bool chat = rq.method == "POST" && (rq.path == "/v1/chat/completions" || rq.path == "/chat/completions") && authorized(rq);
             try {
                 if (!chat) handle(rq, *in.conn);
-                else if (std::unique_ptr<Job> j = prepare(rq, *in.conn)) {
-                    j->own = std::move(in.conn);
-                    queue_.push_back(std::move(j));
+                else {
+                    // Bound both retained request bodies and the number of deferred jobs. The HTTP
+                    // body limit applies per request; without an aggregate limit many valid requests
+                    // can still exhaust host memory while all inference slots are busy.
+                    constexpr size_t kMaxQueuedRequests = 64;
+                    constexpr size_t kMaxQueuedBodyBytes = 256u << 20;
+                    size_t queued_body_bytes = 0;
+                    for (const auto& queued : queue_) queued_body_bytes += queued->rq.body.size();
+                    const bool full = queue_.size() >= kMaxQueuedRequests ||
+                                      queued_body_bytes > kMaxQueuedBodyBytes ||
+                                      rq.body.size() > kMaxQueuedBodyBytes - queued_body_bytes;
+                    if (full) {
+                        ++stats_.rejected;
+                        in.conn->respond(503, "application/json",
+                                         error_json("server request queue is full; retry later", "server_error"),
+                                         {{"Retry-After", "1"}});
+                    } else if (std::unique_ptr<Job> j = prepare(rq, *in.conn)) {
+                        j->own = std::move(in.conn);
+                        queue_.push_back(std::move(j));
+                    }
                 }
             } catch (const std::exception& e) {
                 if (in.conn && !in.conn->headers_sent()) in.conn->respond(500, "application/json", error_json(e.what(), "server_error"));
