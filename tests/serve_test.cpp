@@ -1111,6 +1111,34 @@ int main() {
             const Resp r = read_response(s);
             CHECK(got100 && r.status == 200 && str_at(json(r.body), {"choices", "0", "message", "content"}) == "chunky", "framing: Expect: 100-continue and a chunked request body");
         }
+        // Reject ambiguous framing before consuming any body bytes.
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n");
+            CHECK(read_response(s).status == 400, "framing: Content-Length and Transfer-Encoding together are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n");
+            CHECK(read_response(s).status == 400, "framing: duplicate Content-Length headers are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n");
+            CHECK(read_response(s).status == 400, "framing: duplicate Transfer-Encoding headers are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            std::string wire = "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+            for (int i = 0; i < 65; ++i) wire += "X-Trailer: a\r\n";
+            wire += "\r\n";
+            s.send_all(wire);
+            CHECK(read_response(s).status == 400, "framing: excessive chunk trailer count is rejected");
+        }
     }
 
     // ---- other requests are answered while one runs; the rest wait their turn ----
