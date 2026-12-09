@@ -3043,6 +3043,10 @@ int main() {
                 else if (response.status == 503 && response.header("retry-after") == "1") ++refused;
                 else ++invalid;
             }
+            std::printf("     queue limit results: accepted=%d refused=%d invalid=%d\\n", accepted, refused, invalid);
+            for (size_t i = 0; i < got.size(); ++i)
+                if (got[i].status != 200 && got[i].status != 503)
+                    std::printf("     queue limit response[%zu]: status=%d ok=%d body=%s\\n", i, got[i].status, got[i].ok, got[i].body.substr(0, 100).c_str());
             CHECK(accepted > 0 && refused > 0 && invalid == 0, "queue limit: overload returns retryable 503 while accepted requests finish");
             CHECK(request(r->port(), "GET", "/health").status == 200 && r->hf.n_bad_pos.load() == 0,
                   "queue limit: health endpoint and backend remain usable after overload");
