@@ -1,6 +1,6 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 #pragma once
-// limbo/http.hpp — a small HTTP/1.1 server: sockets and poll, one request at a time.
+// limbo/http.hpp — a small HTTP/1.1 server: sockets and poll, no threads of its own.
 //
 // Scope is what an OpenAI-compatible endpoint needs and no more: request line, headers, a body by
 // Content-Length or chunked, `Expect: 100-continue`, responses that close the connection, and
@@ -8,10 +8,10 @@
 // and a client that hangs up never takes the server down (SIGPIPE is never raised: sends use
 // MSG_NOSIGNAL and a failed send marks the connection broken).
 //
-// One request is served at a time, but a long request does not blind the server: while a handler
-// runs it may call Conn::yield(), which accepts waiting connections and answers the cheap GETs
-// (health, models) on the spot; any other request is parked and served, in arrival order, when the
-// running one finishes. No mutex anywhere: everything runs on the thread that calls run().
+// Two ways to drive it, both on the caller's thread, no mutex anywhere. next() hands out one complete request with its
+// connection, which the caller keeps for as long as it likes (Service::serve: many answers in flight). run() calls a
+// handler for one request at a time; a long handler may call Conn::yield(), which accepts waiting connections and answers
+// the cheap GETs (health, models) on the spot and parks the rest in arrival order.
 //
 // The listener binds the address it is given (the caller decides; limbo serve defaults to 127.0.0.1).
 
@@ -40,6 +40,7 @@ struct ServerOptions {
     int write_timeout_ms = 30000;   // one blocked write
     size_t max_header_bytes = 64 * 1024;
     size_t max_body_bytes = 256u << 20;
+    size_t max_pending_connections = 256;  // incomplete requests held by next(); excess sockets are closed
 };
 
 class Server;
@@ -101,6 +102,14 @@ public:
     // Serves at most one waiting connection, waiting up to timeout_ms for it. True when one was served.
     bool serve_one(const Handler& h, int timeout_ms);
 
+    // For a caller that runs requests side by side: the next complete request, waiting up to timeout_ms for one.
+    // The caller owns the connection; its yield() and waiting() do nothing. A silent connection never blocks others.
+    struct Incoming {
+        Request request;
+        std::unique_ptr<Conn> conn;
+    };
+    bool next(Incoming* out, int timeout_ms);
+
 private:
     friend class Conn;
     Server() = default;
@@ -113,6 +122,7 @@ private:
     ServerOptions opt_;
     const Handler* handler_ = nullptr;  // set while a handler runs, for yield()
     std::deque<int> parked_;
+    std::vector<std::pair<int, long long>> silent_;  // next(): accepted, nothing sent yet (fd, deadline in ms)
     bool in_light_ = false;
     int depth_ = 0;
 };

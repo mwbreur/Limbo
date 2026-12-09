@@ -25,11 +25,14 @@ void line(const char* tag, const std::string& text, long id = -1, Tone tone = To
 // The same text with an escape-free dim style for secondary words, empty when colour is off.
 std::string dim(const std::string& s);
 
-// Cadence marks for completed requests: one line each at the three marks, the third also switches
-// the scrollback to the accent palette. note_base(seed) restarts the count (test); tinted(): the
-// third mark has fired. With colour off a mark is consumed silently.
+// note() only claims a mark; settle() writes what is held, at a moment the caller picks (nothing left in flight).
 void note(uint64_t completed);
+void settle();
+void set_columns(int cols);   // 0: the terminal's own width
 void note_base(uint64_t seed);
+// Short cadence: the first four notes step onto the cadence's own positions instead of only passing
+// them, so the whole ladder shows inside four requests; later notes add on from the last position.
+void note_pace();
 bool tinted();
 
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));

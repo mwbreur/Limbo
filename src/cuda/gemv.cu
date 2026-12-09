@@ -1372,6 +1372,33 @@ bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float
     return true;
 }
 
+bool gemv_many(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
+               bool accumulate, cudaStream_t s) {
+    for (int at = 0; at < C;) {
+        const float* xa = x + static_cast<size_t>(at) * x_stride;
+        float* ya = y + static_cast<size_t>(at) * y_stride;
+        int n = std::min(16, C - at);
+        if (gemv_cols(type, W, xa, x_stride, ya, y_stride, n_out, n_in, n, accumulate, s)) {
+            at += n;
+            continue;
+        }
+        (void)cudaGetLastError();
+        if (n > 8) {
+            n = 8;
+            if (gemv_cols(type, W, xa, x_stride, ya, y_stride, n_out, n_in, n, accumulate, s)) {
+                at += n;
+                continue;
+            }
+            (void)cudaGetLastError();
+        }
+        for (int t = 0; t < n; ++t)
+            if (!gemv(type, W, xa + static_cast<size_t>(t) * x_stride, ya + static_cast<size_t>(t) * y_stride, n_out, n_in, accumulate, s))
+                return false;
+        at += n;
+    }
+    return true;
+}
+
 bool gemv_experts(uint32_t type, const void* W, uint64_t expert_bytes, const int32_t* ids, int n_sel,
                   const float* x, int x_stride, float* y, int n_out, int n_in, cudaStream_t s, int x_group) {
     if (!operands_ok(type, n_in, n_out) || n_sel <= 0 || x_group < 1) return false;
@@ -1467,7 +1494,7 @@ bool gemv_dual(uint32_t type, const void* W0, const void* W1, const float* x, fl
     if (!operands_ok(type, n_in, n_out)) return false;
     const int n_tail = n_in % 256;
     if (n_tail % 8 != 0) return false;
-    if (frag_takes(type, n_in, s))
+    if (frag_takes(type, n_in, n_out, s))
         return frag_cols(type, W0, x, n_in, y0, n_out, n_out, n_in, 1, false, s) && frag_cols(type, W1, x, n_in, y1, n_out, n_out, n_in, 1, false, s);
     const bool ax = x_aligned(x);
     if (ax && type == kQ6_K && n_tail == 0 && q6k_launch(W0, W1, x, nullptr, 0, y0, y1, 0, n_out, n_in, 1, false, 2, s)) return true;

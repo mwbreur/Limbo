@@ -28,6 +28,9 @@ uint64_t up(uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 struct Sizes {
     uint64_t S = 0, hist = 0;  // bytes of one layer's S and conv history
     uint64_t phist = 0;        // bytes of the qwen4exp PLE chain's conv history (one buffer, not per layer)
+    // qwen4exp's sparse indexer, per full-attention layer: the ring of raw keys (the block being filled: checkpointed and a
+    // slot's own) and the pooled block keys (positional like K/V: a slot's own, copied when a prefix is shared)
+    uint64_t qring = 0, qpool = 0;
     int n_gdn = 0, n_full = 0;
 };
 
@@ -45,6 +48,10 @@ Sizes sizes_of(const I_& I) {
         z.phist = uint64_t(I.q.kern > 0 ? I.q.kern - 1 : 0) * uint64_t(I.q.ngram) * uint64_t(I.q.hc) * uint64_t(c.n_embd) *
                   sizeof(float);
     for (const Layer& y : I.L) (y.full ? z.n_full : z.n_gdn)++;
+    if (I.q4e && I.q.idx_kpool > 0) {
+        z.qring = 16 * 128 * sizeof(__half);
+        z.qpool = (uint64_t(I.n_ctx) / uint64_t(I.q.idx_kpool) + 1) * 128 * sizeof(__half);
+    }
     return z;
 }
 
@@ -82,8 +89,9 @@ bool Gpu::Impl::state_ready() {
 
 void Gpu::Impl::state_sizes() {
     const Sizes z = sizes_of(*this);
-    st.snap_bytes = uint64_t(z.n_gdn) * (up(z.S) + up(z.hist)) + up(z.phist);
-    st.slot_bytes = st.snap_bytes + uint64_t(n_chunks() + 1) * sizeof(int32_t);  // the recurrent state and the page table
+    st.snap_bytes = uint64_t(z.n_gdn) * (up(z.S) + up(z.hist)) + up(z.phist) + uint64_t(z.n_full) * up(z.qring);
+    // the recurrent state, the indexer's pooled keys and the page table
+    st.slot_bytes = st.snap_bytes + uint64_t(z.n_full) * up(z.qpool) + uint64_t(n_chunks() + 1) * sizeof(int32_t);
 }
 
 // ---- snapshots ----------------------------------------------------------------------------------------
@@ -162,6 +170,13 @@ bool Gpu::snapshot(int slot) {
         ok &= cudaMemcpyAsync(at, I.q.phist, z.phist, cudaMemcpyDeviceToDevice, I.stream) == cudaSuccess;
         at += up(z.phist);
     }
+    if (z.qring && I.ensure_qsa()) {
+        for (__half* r : I.qsa.ring) {
+            if (!r) continue;
+            ok &= cudaMemcpyAsync(at, r, z.qring, cudaMemcpyDeviceToDevice, I.stream) == cudaSuccess;
+            at += up(z.qring);
+        }
+    }
     if (size_t(slot) < I.st.snap_tok.size() && !I.q.tok_hist.empty()) I.st.snap_tok[size_t(slot)] = I.q.tok_hist;
     I.st.filled[size_t(slot)] = ok ? 1 : 0;
     return ok;
@@ -183,6 +198,13 @@ bool Gpu::restore(int slot) {
     if (z.phist) {
         ok &= cudaMemcpyAsync(I.q.phist, at, z.phist, cudaMemcpyDeviceToDevice, I.stream) == cudaSuccess;
         at += up(z.phist);
+    }
+    if (z.qring && I.ensure_qsa()) {
+        for (__half* r : I.qsa.ring) {
+            if (!r) continue;
+            ok &= cudaMemcpyAsync(r, at, z.qring, cudaMemcpyDeviceToDevice, I.stream) == cudaSuccess;
+            at += up(z.qring);
+        }
     }
     if (size_t(slot) < I.st.snap_tok.size() && !I.q.tok_hist.empty()) I.q.tok_hist = I.st.snap_tok[size_t(slot)];
     return ok;
@@ -217,10 +239,13 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
     }
     const Sizes z = sizes_of(I);
     const size_t n_pt = size_t(I.n_chunks() + 1) * sizeof(int32_t);
+    const uint64_t blob_b = I.st.slot_bytes - n_pt;  // recurrent state, then the indexer's pooled keys
+    if (z.qring && !I.ensure_qsa()) return int(I.st.slots.size());  // slot 0's keys are made while it is the only one
+    if (want > 1 && !I.q4e && !I.ensure_rows()) cudaGetLastError();  // the batched pass's workspace; without it rows take turns
     while (int(I.st.slots.size()) < want) {
-        if (!room_for(I.st.slot_bytes + (I.df ? I.df->ring_bytes() : 0), keep_free_bytes)) break;
+        if (!room_for(I.st.slot_bytes + (I.df ? I.df->ring_bytes() : 0) + (I.mtp.ready ? 16ull << 20 : 0), keep_free_bytes)) break;
         Impl::Slot h;
-        if (cudaMalloc(&h.blob, I.st.snap_bytes) != cudaSuccess) {
+        if (cudaMalloc(&h.blob, blob_b) != cudaSuccess) {
             cudaGetLastError();
             break;
         }
@@ -229,7 +254,7 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
             cudaFree(h.blob);
             break;
         }
-        h.bytes = I.st.snap_bytes;
+        h.bytes = blob_b;
         cudaMemsetAsync(h.blob, 0, h.bytes, I.stream);  // a new slot starts as after reset()
         cudaMemsetAsync(h.d_pt, 0xff, n_pt, I.stream);
         uint8_t* at = static_cast<uint8_t*>(h.blob);
@@ -247,6 +272,17 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
             h.phist = reinterpret_cast<float*>(at);   // zeroed with the rest of the blob: a new slot starts as reset()
             at += up(z.phist);
         }
+        if (z.qring) {
+            h.qring.assign(I.qsa.ring.size(), nullptr);
+            h.qpool.assign(I.qsa.pool.size(), nullptr);
+            for (size_t l = 0; l < I.qsa.ring.size(); ++l) {
+                if (!I.qsa.ring[l]) continue;
+                h.qring[l] = reinterpret_cast<__half*>(at);
+                at += up(z.qring);
+                h.qpool[l] = reinterpret_cast<__half*>(at);
+                at += up(z.qpool);
+            }
+        }
         if (I.q4e) h.tok_hist.assign(size_t(I.n_ctx), int32_t(-1));
         if (I.df && !I.df->ensure_slot(int(I.st.slots.size()))) {  // the slot's context cache beside its state
             cudaGetLastError();
@@ -255,22 +291,33 @@ int Gpu::set_slots(int want, uint64_t keep_free_bytes) {
             break;
         }
         I.st.slots.push_back(std::move(h));
+        I.mtp_slot_kv();
     }
     return int(I.st.slots.size());
 }
 
-bool Gpu::select_slot(int h) {
-    Impl& I = *p_;
+bool Gpu::select_slot(int h) { return p_->select(h); }
+
+bool Gpu::Impl::select(int h) {
+    Impl& I = *this;
     if (!I.state_ready() || h < 0 || h >= int(I.st.slots.size())) return false;
     if (h == I.st.cur) return true;
+    if (!I.mtp.per.empty()) {
+        const auto& kv = I.mtp.per[size_t(h) < I.mtp.per.size() ? size_t(h) : 0];
+        I.mtp.kc = kv.first, I.mtp.vc = kv.second;
+    }
     Impl::Slot& a = I.st.slots[size_t(I.st.cur)];
     Impl::Slot& b = I.st.slots[size_t(h)];
+    a.qring.swap(I.qsa.ring), I.qsa.ring.swap(b.qring);
+    a.qpool.swap(I.qsa.pool), I.qsa.pool.swap(b.qpool);
     // The live members go into the leaving slot, the arriving slot's into the live members.
     a.S.swap(I.S), I.S.swap(b.S);
     a.hist.swap(I.hist), I.hist.swap(b.hist);
     // the PLE chain's state travels with the slot like S and hist do (a model without a PLE has neither)
     std::swap(a.phist, I.q.phist);
     std::swap(I.q.phist, b.phist);
+    a.df_from = I.df_from;  // where each conversation's drafter context begins, not the last prompt's
+    I.df_from = b.df_from;
     a.tok_hist.swap(I.q.tok_hist);
     I.q.tok_hist.swap(b.tok_hist);
     for (int v = 0; v < 2; ++v) {

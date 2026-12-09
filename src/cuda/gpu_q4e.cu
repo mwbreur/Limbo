@@ -161,6 +161,11 @@ __global__ void q4e_bell_kernel(const int32_t* __restrict__ ids, int n, const in
     }
 }
 
+// The split alone: every selection's slot, for a pass that has all its experts on the card.
+__global__ void q4e_split_kernel(const int32_t* __restrict__ ids, int n, const int32_t* table, int32_t* d_sel) {
+    if (threadIdx.x < n) d_sel[threadIdx.x] = __ldcv(table + ids[threadIdx.x]);
+}
+
 // The prefetch's prediction into the host's mapped table, then its flag = seq (the bell's ordering).
 __global__ void q4e_pred_kernel(const int32_t* __restrict__ top, int32_t* h_ids, uint32_t* flag, const uint32_t* __restrict__ d_seq) {
     if (threadIdx.x < 16) h_ids[threadIdx.x] = top[threadIdx.x];
@@ -176,7 +181,7 @@ __global__ void q4e_pred_kernel(const int32_t* __restrict__ top, int32_t* h_ids,
 // does, or ~10 s pass: err = seq, the host fails the step), then the block copies nw words of what the host wrote
 // (zeros when it never came).
 __global__ void q4e_wait_kernel(const uint32_t* flag, const uint32_t* abort_f, uint32_t* err_f, const uint32_t* __restrict__ d_seq,
-                                const uint32_t* src, uint32_t* dst, int nw) {
+                                const uint32_t* src, uint32_t* dst, int nw, uint32_t* at_f, int which) {
     __shared__ int ok;
     if (threadIdx.x == 0) {
         const uint32_t want = *d_seq;
@@ -188,6 +193,7 @@ __global__ void q4e_wait_kernel(const uint32_t* flag, const uint32_t* abort_f, u
                 break;
             }
             if (clock64() - t0 > 25000000000ll) {
+                *reinterpret_cast<volatile uint32_t*>(at_f) = uint32_t(which);
                 *reinterpret_cast<volatile uint32_t*>(err_f) = want;
                 r = 0;
                 break;
@@ -228,15 +234,16 @@ inline uint64_t ple_hash(uint64_t r) {
 }
 }  // namespace
 
-void Gpu::Impl::q4e_ple_rows(int32_t token, int pos, float* emb, bool ahead) {
+void Gpu::Impl::q4e_ple_rows(int32_t token, int pos, float* emb, bool ahead, const int32_t* hist) {
     Q4e& qq = q;
+    if (!hist) hist = qq.tok_hist.data();
     const int np = qq.np, ngram = qq.ngram;
     const int per = qq.n_heads / (ngram - 1);
     int64_t ctx[8];
     ctx[0] = token;
     bool cut = false;
     for (int s = 1; s < ngram; ++s) {
-        const int64_t t = pos - s >= 0 ? int64_t(qq.tok_hist[static_cast<size_t>(pos - s)]) : -1;
+        const int64_t t = pos - s >= 0 ? int64_t(hist[static_cast<size_t>(pos - s)]) : -1;
         cut = cut || t < 0 || t == qq.eos;
         ctx[s] = cut ? qq.eos : t;
     }
@@ -259,7 +266,7 @@ void Gpu::Impl::q4e_ple_rows(int32_t token, int pos, float* emb, bool ahead) {
                     Q4e::PleSlot& sl = qq.ple_cache[(b + uint64_t(p)) & qq.ple_mask];
                     const uint64_t t1 = sl.tag.load(std::memory_order_acquire);
                     if (t1 != want) continue;
-                    alignas(16) uint8_t tmp[96];
+                    alignas(16) uint8_t tmp[sizeof(Q4e::PleSlot::row)];
                     std::memcpy(tmp, sl.row, size_t(qq.row_bytes));
                     std::atomic_thread_fence(std::memory_order_acquire);
                     if (sl.tag.load(std::memory_order_relaxed) != t1) break;
@@ -285,7 +292,7 @@ void Gpu::Impl::q4e_ple_rows(int32_t token, int pos, float* emb, bool ahead) {
         ++misses;
         // read, not faulted: a fault maps the page into this process (and keeps it there), a pread leaves it in the
         // page cache only
-        alignas(16) uint8_t rd[128];
+        alignas(16) uint8_t rd[sizeof(Q4e::PleSlot::row)];
         const uint8_t* src = qq.table + rows[h] * qq.row_bytes;
         if (qq.table_fd >= 0 && qq.row_bytes <= sizeof rd &&
             pread_full(qq.table_fd, rd, qq.row_bytes, qq.table_off + rows[h] * qq.row_bytes))
@@ -416,7 +423,7 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
     qq.ctl_dev[1] = qq.ctl_dev[0] + 1;
     if (const char* d = std::getenv("LIMBO_Q4E_SPLIT_MIN")) qq.split_min = std::max(0, std::atoi(d));
     for (int b = 0; b < 2 && qq.n_heads > 0; ++b)
-        if (cudaHostAlloc(reinterpret_cast<void**>(&qq.emb_h[b]), sizeof(float) * size_t(kQ4eRows) * size_t(qq.n_heads) * size_t(qq.np),
+        if (cudaHostAlloc(reinterpret_cast<void**>(&qq.emb_h[b]), sizeof(float) * size_t(row_cap) * size_t(qq.n_heads) * size_t(qq.np),
                           cudaHostAllocMapped) !=
                 cudaSuccess ||
             cudaHostGetDevicePointer(reinterpret_cast<void**>(&qq.emb_hd[b]), qq.emb_h[b], 0) != cudaSuccess) {
@@ -440,7 +447,18 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
     // them for the same bytes — which is the point of sizing slots per layer rather than in experts.
     auto carve = [&](uint64_t want, bool vram) -> uint64_t {
         if (want == 0) return 0;
-        const uint64_t per_layer = want / uint64_t(nl);
+        // what a layer that holds all its experts leaves of its share goes to the others
+        uint64_t per_layer = want / uint64_t(nl);
+        for (int it = 0; it < nl; ++it) {
+            uint64_t full = 0;
+            int open = 0;
+            for (const Q4e::Slab& s : qq.slab)
+                if (s.blob * uint64_t(ne) <= per_layer) full += s.blob * uint64_t(ne);
+                else ++open;
+            const uint64_t next = open && want > full ? (want - full) / uint64_t(open) : per_layer;
+            if (next <= per_layer) break;
+            per_layer = next;
+        }
         uint64_t total = 0;
         for (int l = 0; l < nl; ++l) {
             const Q4e::Slab& s = qq.slab[size_t(l)];
@@ -568,6 +586,7 @@ bool Gpu::Impl::q4e_cache_open(uint64_t vram_budget, uint64_t ram_budget, std::s
             s.ram_expert_of.assign(size_t(nt), -1);
             s.ram_ready.assign(size_t(nt), 0);
             s.ram_pending.assign(size_t(nt), 0);
+            s.ram_stamp.assign(size_t(nt), ~0u);
             off += want;
         }
         qq.ram_bytes = off;
@@ -888,7 +907,28 @@ void Gpu::Impl::q4e_rebalance() {
         if (!qq.lt.empty())
             for (int e = 0; e < ne; ++e) qq.lt[size_t(l) * size_t(ne) + size_t(e)] += float(qpf.cnt_h[size_t(l) * size_t(ne) + size_t(e)]);
         Q4e::Slab& s = qq.slab[size_t(l)];
-        if (!s.base || !s.ram || s.n_slots == 0) continue;
+        if (!s.base || s.n_slots == 0) continue;
+        if (!s.ram) {   // no RAM tier: the empty slots take the hottest experts off the mapping (the compute stream is idle here)
+            const Layer& y = L[size_t(l)];
+            std::vector<int32_t> out;
+            for (int e = 0; e < ne; ++e)
+                if (s.slot_of[size_t(e)] < 0) out.push_back(e);
+            std::sort(out.begin(), out.end(), [&](int32_t a, int32_t b) { return heat[a] > heat[b]; });
+            size_t i = 0;
+            for (int t = 0; t < s.n_slots && i < out.size(); ++t) {
+                if (s.expert_of[size_t(t)] != -1) continue;
+                const uint64_t ex = static_cast<uint32_t>(out[i]);
+                uint8_t* dst = s.base + uint64_t(t) * s.blob;
+                if (cudaMemcpyAsync(dst, y.geh.p + ex * y.ge_bytes, y.ge_bytes, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+                    cudaMemcpyAsync(dst + s.ge, y.ueh.p + ex * y.ge_bytes, y.ge_bytes, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess ||
+                    cudaMemcpyAsync(dst + 2 * s.ge, y.deh.p + ex * y.de_bytes, y.de_bytes, cudaMemcpyHostToDevice, qq.cstream) != cudaSuccess)
+                    break;
+                s.expert_of[size_t(t)] = out[i];
+                s.slot_of[size_t(out[i])] = t;
+                ++i;
+            }
+            continue;
+        }
         std::vector<int32_t> win, los;
         for (int e = 0; e < ne; ++e) {
             const int32_t rt = s.ram_slot_of[size_t(e)];
@@ -922,6 +962,7 @@ void Gpu::Impl::q4e_pr_drain() {
 void Gpu::Impl::q4e_cache_close() {
     Q4e& qq = q;
     qq.profile_save();
+    qq.ple_ahead.join();
     qq.fill_stop.store(true, std::memory_order_release);
     if (qq.filler.joinable()) qq.filler.join();
     if (qq.cstream) (void)cudaStreamSynchronize(qq.cstream);
@@ -985,7 +1026,9 @@ void Gpu::Impl::q4e_fill_loop() {
 
 void Gpu::Impl::q4e_cache_decay() {
     for (float& h : q.eheat) h *= q.decay;
-    q.pr_budget = 48;   // promotions a token (one in flight a layer): each is ~2 blobs over the bus, off the step's stream
+    // promotions a token (one in flight a layer): each is ~2 blobs over the bus, off the step's stream
+    static const int per_token = std::getenv("LIMBO_Q4E_PROMOTE") ? std::max(0, std::atoi(std::getenv("LIMBO_Q4E_PROMOTE"))) : 48;
+    q.pr_budget = per_token;
     ++q.epoch;
 }
 
@@ -995,6 +1038,10 @@ bool Gpu::Impl::q4e_bell(int idx, int l, const int32_t* ids, int n, const float*
     static_assert(kQ4ePairs == int(sizeof(Q4eCtl::miss_idx) / sizeof(int32_t)), "ctl holds a window's pairs");
     Q4e& qq = q;
     if (n <= 0 || pair0 + n > kQ4ePairs || nx % 4 != 0) return false;
+    if (qq.resident) {
+        q4e_split_kernel<<<1, kQ4ePairs, 0, stream>>>(ids, n, qq.slot_map_d + size_t(l) * size_t(c.n_expert), qq.d_sel + pair0);
+        return cudaGetLastError() == cudaSuccess;
+    }
     q4e_bell_kernel<<<1, kQ4ePairs, 0, stream>>>(ids, n, qq.slot_map_d + size_t(l) * size_t(c.n_expert), qq.d_sel + pair0,
                                                  qq.split_d + pair0, qq.split_d + kQ4ePairs + pair0, reinterpret_cast<const float4*>(x),
                                                  reinterpret_cast<float4*>(xh_d), nx / 4, qq.flag_d + Q4e::kBell + idx, qq.d_seq);
@@ -1006,7 +1053,7 @@ bool Gpu::Impl::q4e_wait(int flag, const void* src_d, void* dst, int nw) {
     Q4e& qq = q;
     q4e_wait_kernel<<<1, 256, 0, stream>>>(qq.flag_d + flag, qq.flag_d + Q4e::kAbort, qq.flag_d + Q4e::kErr, qq.d_seq,
                                            static_cast<const uint32_t*>(src_d),
-                                           static_cast<uint32_t*>(dst), nw);
+                                           static_cast<uint32_t*>(dst), nw, qq.flag_d + Q4e::kErrAt, flag);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1038,7 +1085,9 @@ void Gpu::Impl::q4e_abort() { __atomic_store_n(q.flag_h + Q4e::kAbort, q.seq, __
 bool Gpu::Impl::q4e_end() {
     if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
     if (__atomic_load_n(q.flag_h + Q4e::kErr, __ATOMIC_ACQUIRE) != q.seq) return true;
-    std::fprintf(stderr, "q4e: a doorbell wait timed out (seq %u): the step's results are void\n", q.seq);
+    const int at = int(q.flag_h[Q4e::kErrAt]);  // the flag the device gave up on
+    std::fprintf(stderr, "q4e: a doorbell wait timed out (seq %u, %s %d): the step's results are void\n", q.seq,
+                 at >= Q4e::kPle ? "PLE buffer" : "layer.group", at >= Q4e::kPle ? at - Q4e::kPle : (at - Q4e::kDone) / 2 * 10 + (at - Q4e::kDone) % 2);
     return false;
 }
 
@@ -1047,6 +1096,16 @@ namespace {
 // holds every stream until the wait gives up. Every module loads at start instead (~16 MB of VRAM, measured).
 [[maybe_unused]] const int q4e_eager = ::setenv("CUDA_MODULE_LOADING", "EAGER", 1);
 }  // namespace
+
+// Every expert of every layer in a card slot: only a prompt pass that borrows slots changes that.
+bool Gpu::Impl::q4e_resident() const {
+    for (const Q4e::Slab& s : q.slab) {
+        if (!s.slot_of || !s.base) return false;
+        for (int e = 0; e < c.n_expert; ++e)
+            if (s.slot_of[e] < 0) return false;
+    }
+    return !q.slab.empty();
+}
 
 // After the split has landed: every slot it hit is this epoch's, so no victim.
 void Gpu::Impl::q4e_split_book(int l, int n, int pair0) {
@@ -1102,6 +1161,7 @@ void Gpu::Impl::q4e_cache_admit(int l, const int32_t* sel, const int32_t* dslot,
             src[i] = {r, r + s.ge, r + 2 * s.ge};
             ++qq.miss_ram;
             held_ram[nheld_ram++] = t;
+            s.ram_stamp[size_t(t)] = qq.epoch;
             if (!s.ram_pending[size_t(t)] && heat[e] > best_h) {
                 best = i;
                 best_h = heat[e];
@@ -1148,25 +1208,9 @@ void Gpu::Impl::q4e_cache_admit(int l, const int32_t* sel, const int32_t* dslot,
                 ++qq.promotions;
             }
         }
-    } else {
-        // No RAM tier: the copy comes off the file's mapping on the step's stream (pageable: the driver stages it
-        // and blocks this thread on whatever the page cache cannot serve).
-        for (int i = 0; s.n_slots > 0 && i < n_used; ++i) {
-            if (is_hit[i]) continue;
-            const int victim = s.used < s.n_slots ? s.used++ : coldest_slot();
-            if (victim < 0) continue;
-            const int32_t old = s.expert_of[size_t(victim)];
-            if (old >= 0) s.slot_of[static_cast<uint32_t>(old)] = -1;
-            s.expert_of[size_t(victim)] = sel[i];
-            s.slot_of[static_cast<uint32_t>(sel[i])] = victim;
-            s.stamp[size_t(victim)] = qq.epoch;
-            const uint64_t ex = static_cast<uint32_t>(sel[i]);
-            uint8_t* dst = s.base + uint64_t(victim) * s.blob;
-            (void)cudaMemcpyAsync(dst, y.geh.p + ex * y.ge_bytes, y.ge_bytes, cudaMemcpyHostToDevice, stream);
-            (void)cudaMemcpyAsync(dst + s.ge, y.ueh.p + ex * y.ge_bytes, y.ge_bytes, cudaMemcpyHostToDevice, stream);
-            (void)cudaMemcpyAsync(dst + 2 * s.ge, y.deh.p + ex * y.de_bytes, y.de_bytes, cudaMemcpyHostToDevice, stream);
-        }
     }
+    // A layer without a RAM tier promotes nothing here. The copy would come off the file's mapping, a pageable copy waits for
+    // its stream, and the stream is waiting for this thread: a deadlock until the doorbell gives up. q4e_rebalance fills them.
 
     // Every miss that neither tier holds is queued to the filler. The step does not wait for it.
     for (int i = 0; s.ram && i < n_used; ++i) {
@@ -1195,7 +1239,7 @@ int32_t Gpu::Impl::q4e_ram_fill(int l, int32_t e, const int32_t* held, int nheld
     } else {
         float coldest = FLT_MAX;
         for (int t = 0; t < s.ram_slots; ++t) {
-            if (s.ram_pending[size_t(t)]) continue;
+            if (s.ram_pending[size_t(t)] || s.ram_stamp[size_t(t)] == qq.epoch) continue;
             bool taken = false;
             for (int h = 0; h < nheld; ++h)
                 if (held[h] == t) taken = true;
@@ -1346,7 +1390,7 @@ bool Gpu::Impl::q4e_moe(int l) {
     if (!dec::topk(rlog, cc.n_expert, nu, 1, ids, wts, s)) return false;
     if (!q4e_bell(2 * l, l, ids, nu, qq.mixed, qq.host_x_d, e, 0)) return false;
     // the next layer's likely experts, for the feeder's prefetch (behind the bell: the lane starts first)
-    if (qq.pf_n > 0 && l + 1 < cc.n_layer_main) {
+    if (qq.pf_n > 0 && !qq.resident && l + 1 < cc.n_layer_main) {
         if (!gemv(L[size_t(l) + 1].router, qq.mixed, qq.pred_rlog, cc.n_expert, e) ||
             !dec::topk(qq.pred_rlog, cc.n_expert, 16, 1, qq.pred_top, qq.pred_w, s))
             return false;
@@ -1382,11 +1426,13 @@ bool Gpu::Impl::q4e_moe(int l) {
 
     const int wi = ck.on && ck.nw < 128 ? ck.nw++ : -1;
     if (wi >= 0) (void)cudaEventRecord(ck.w0[wi], s);
-    if (!q4e_wait(Q4e::kDone + 2 * l, qq.ctl_d[0], qq.ctl_dev[0], Q4eCtl::kHead + nu)) return false;
+    if (!qq.resident && !q4e_wait(Q4e::kDone + 2 * l, qq.ctl_d[0], qq.ctl_dev[0], Q4eCtl::kHead + nu)) return false;
     if (wi >= 0) (void)cudaEventRecord(ck.w1[wi], s);
-    const dim3 g1(static_cast<unsigned>((e + 255) / 256), Q4e::kDma), g2(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(nu));
-    q4e_scatter_kernel<<<g1, 256, 0, s>>>(dn, qq.dn_dma, qq.ctl_dev[0]->dma_idx, &qq.ctl_dev[0]->n_dma, e);
-    q4e_scatter_kernel<<<g2, 256, 0, s>>>(dn, qq.host_dn_d, qq.ctl_dev[0]->miss_idx, &qq.ctl_dev[0]->n_miss, e);
+    if (!qq.resident) {
+        const dim3 g1(static_cast<unsigned>((e + 255) / 256), Q4e::kDma), g2(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(nu));
+        q4e_scatter_kernel<<<g1, 256, 0, s>>>(dn, qq.dn_dma, qq.ctl_dev[0]->dma_idx, &qq.ctl_dev[0]->n_dma, e);
+        q4e_scatter_kernel<<<g2, 256, 0, s>>>(dn, qq.host_dn_d, qq.ctl_dev[0]->miss_idx, &qq.ctl_dev[0]->n_miss, e);
+    }
     if (cudaMemsetAsync(qq.out, 0, sizeof(float) * e, s) != cudaSuccess) return false;
     ops::moe_combine(qq.out, dn, wts, shared, sg, e, nu, s);
     return cudaGetLastError() == cudaSuccess;
@@ -1434,6 +1480,10 @@ bool Gpu::Impl::q4e_moe_serve(int l) {
     Layer& y = L[static_cast<size_t>(l)];
     const int e = cc.n_embd, nu = cc.n_used, nff = cc.n_ff_exp;
     Q4eClock& ck = Q4eClock::get();
+    if (qq.resident) {
+        qq.cache_hits += uint64_t(nu);
+        return true;
+    }
     const auto t_wait = std::chrono::steady_clock::now();
     if (!q4e_bell_wait(2 * l)) return false;
     const auto t_bell = std::chrono::steady_clock::now();
@@ -1560,7 +1610,7 @@ bool Gpu::Impl::q4e_moe_serve(int l) {
 // router, the top-k, the residency split and its doorbell, the resident experts and the shared expert. Every op is the
 // _rows sibling of the single step's, on the group's rows; the second group reads the first's K/V, conv inputs and
 // delta-net state (Stmp when the window does not write back).
-bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, bool write_back, bool split, int pb) {
+bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, bool write_back, bool split, int pb, bool batched) {
     Impl& I = *this;
     const Cfg& cc = c;
     Q4e& qq = q;
@@ -1587,7 +1637,23 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
             return false;
         ops::ple_gate_rows(qrw.pkey + R * pitch, st, qrw.pval + R * e, y.ple_gk, y.ple_gq, qrw.pgated + R * pitch, hc, e, n, eps, s);
         if (!dec::rmsnorm(qrw.pgated + R * pitch, y.ple_gc, qrw.pnrm + R * pitch, e, eps, n, s, pitch, pitch, hc)) return false;
-        ops::ple_conv_silu_rows(qrw.pnrm + R * pitch, qrw.phist, y.ple_conv, qrw.pconv + R * pitch, pitch, qq.kern, qq.ngram, n, s);
+        if (!batched) {
+            ops::ple_conv_silu_rows(qrw.pnrm + R * pitch, qrw.phist, y.ple_conv, qrw.pconv + R * pitch, pitch, qq.kern, qq.ngram, n, s);
+        } else {
+            const size_t ph_n = size_t(qq.kern - 1) * size_t(qq.ngram) * size_t(pitch) * sizeof(float);
+            for (int k = 0; k < qrw.n_runs; ++k) {
+                const Q4eRows::Run& u = qrw.runs[k];
+                if (u.r0 < r0 || u.r0 >= r0 + n) continue;
+                if (!select(u.slot)) return false;
+                float* h = qq.phist;
+                if (u.n > 1) {  // the conv advances what it is given: a run that may be rejected works on a copy
+                    h = qrw.phist;
+                    if (cudaMemcpyAsync(h, qq.phist, ph_n, cudaMemcpyDeviceToDevice, s) != cudaSuccess) return false;
+                }
+                ops::ple_conv_silu_rows(qrw.pnrm + size_t(u.r0) * pitch, h, y.ple_conv, qrw.pconv + size_t(u.r0) * pitch, pitch, qq.kern,
+                                        qq.ngram, u.n, s);
+            }
+        }
         ops::add_into(st, qrw.pgated + R * pitch, qrw.pconv + R * pitch, n * pitch, s);
     }
 
@@ -1608,26 +1674,50 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
         } else {
             vsrc = kbuf;
         }
-        I.q4e_prep(l, qfull, kbuf, vsrc, y.qn, y.kn, qbuf, pd, n);
-        bool sparse = false;
-        if (y.iq.p && !I.q4e_qsa(l, mixed, e, n, pos0 + r0, pd, qbuf, qfull, attn, &sparse)) return false;
-        if (!sparse && !I.q4e_attend(l, qbuf, qfull, attn, qrw.attn_scr, pd, n)) return false;
+        if (!batched) {
+            I.q4e_prep(l, qfull, kbuf, vsrc, y.qn, y.kn, qbuf, pd, n);
+            bool sparse = false;
+            if (y.iq.p && !I.q4e_qsa(l, mixed, e, n, pos0 + r0, pd, qbuf, qfull, attn, &sparse)) return false;
+            if (!sparse && !I.q4e_attend(l, qbuf, qfull, attn, qrw.attn_scr, pd, n)) return false;
+        } else {
+            for (int k = 0; k < qrw.n_runs; ++k) {
+                const Q4eRows::Run& u = qrw.runs[k];
+                if (u.r0 < r0 || u.r0 >= r0 + n) continue;
+                if (!select(u.slot)) return false;  // its page table and its indexer
+                const int* pb_ = qrw.d_args + 2 * u.r0 + 1;
+                const size_t T_ = size_t(u.r0 - r0);
+                I.q4e_prep(l, qfull + T_ * 2 * qw, kbuf + T_ * kvw, vsrc + T_ * kvw, y.qn, y.kn, qbuf + T_ * qw, pb_, u.n);
+                bool sparse = false;
+                if (y.iq.p && !I.q4e_qsa(l, mixed + T_ * e, e, u.n, u.pos, pb_, qbuf + T_ * qw, qfull + T_ * 2 * qw, attn + T_ * qw, &sparse))
+                    return false;
+                if (!sparse && !I.q4e_attend(l, qbuf + T_ * qw, qfull + T_ * 2 * qw, attn + T_ * qw, qrw.attn_scr, pb_, u.n)) return false;
+            }
+        }
         if (!q4e_gemv_rows(y.o.type, y.o.p, attn, qw, qrw.out + R * e, e, e, qw, n, s)) return false;
     } else {
         // This layer's own conv input (commit replays layer by layer); the second group's conv reads the first's rows.
-        float* qkvbuf = qrw.qkvk + size_t(l) * size_t(kQ4eRows) * size_t(cc.qkv_w);
+        float* qkvbuf = qrw.qkvk + size_t(l) * size_t(row_cap) * size_t(cc.qkv_w);
         if (!q4e_gemv_rows(y.qkv.type, y.qkv.p, mixed, e, qkvbuf + R * cc.qkv_w, cc.qkv_w, cc.qkv_w, e, n, s)) return false;
-        ops::conv_silu_rows(qkvbuf, I.hist[size_t(l)], y.conv, qrw.conv, cc.qkv_w, r0 + n, s, write_back && r0 + n == T, r0);
+        if (!batched) {
+            ops::conv_silu_rows(qkvbuf, I.hist[size_t(l)], y.conv, qrw.conv, cc.qkv_w, r0 + n, s, write_back && r0 + n == T, r0);
+        } else {
+            int k0 = 0, nk = 0;
+            q4e_group_runs(r0, n, &k0, &nk);
+            ops::conv_silu_runs(static_cast<const ops::RunState*>(qrw.d_runs) + size_t(l) * kQ4eBatch + k0, nk, qkvbuf, y.conv, qrw.conv,
+                                cc.qkv_w, s);
+        }
         ops::head_norm_rows(qrw.conv + R * cc.qkv_w, cc.qkv_w, qrw.qk + R * qkn_w, qkn_w, n, 2 * cc.n_k_head, cc.gdn_head, gdn_eps,
                             gdn_scale, s);
         // This layer's own alpha/beta slot (commit reads it back, coef'd).
         const int ab_stride = 2 * cc.dt_rank;
-        float* al = qrw.ab + size_t(l) * size_t(kQ4eRows) * ab_stride + R * ab_stride;
+        float* al = qrw.ab + size_t(l) * size_t(row_cap) * ab_stride + R * ab_stride;
         float* be = al + cc.dt_rank;
         if (y.alpha.type == F32 && y.beta.type == F32 && e <= 2048 && cc.dt_rank <= 64) {
-            if (!dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), mixed, e, al, be,
-                               ab_stride, cc.dt_rank, e, n, 2, s))
-                return false;
+            for (int at = 0; at < n; at += dec::kMaxRows)
+                if (!dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), mixed + size_t(at) * e,
+                                   e, al + size_t(at) * ab_stride, be + size_t(at) * ab_stride, ab_stride, cc.dt_rank, e,
+                                   std::min(dec::kMaxRows, n - at), 2, s))
+                    return false;
         } else if (!q4e_gemv_rows(y.alpha.type, y.alpha.p, mixed, e, al, ab_stride, cc.dt_rank, e, n, s) ||
                    !q4e_gemv_rows(y.beta.type, y.beta.p, mixed, e, be, ab_stride, cc.dt_rank, e, n, s)) {
             return false;
@@ -1636,8 +1726,16 @@ bool Gpu::Impl::q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, boo
         // a split window that does not write back: the first group leaves its state in Stmp, the second starts there
         float* S_in = split && r0 > 0 && !write_back ? qrw.Stmp : I.S[size_t(l)];
         float* S_out = split && r0 == 0 && !write_back ? qrw.Stmp : nullptr;
-        ops::gdn_scan_rows(S_in, qrw.qk + R * qkn_w, qkn_w, qrw.conv + R * cc.qkv_w + 2 * qn, cc.qkv_w, al, be, ab_stride,
-                           qrw.o + R * vn, vn, n, cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s, write_back, S_out);
+        if (!batched) {
+            ops::gdn_scan_rows(S_in, qrw.qk + R * qkn_w, qkn_w, qrw.conv + R * cc.qkv_w + 2 * qn, cc.qkv_w, al, be, ab_stride,
+                               qrw.o + R * vn, vn, n, cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s, write_back, S_out);
+        } else {
+            int k0 = 0, nk = 0;
+            q4e_group_runs(r0, n, &k0, &nk);
+            ops::gdn_scan_runs(static_cast<const ops::RunState*>(qrw.d_runs) + size_t(l) * kQ4eBatch + k0, nk, qrw.qk, qkn_w,
+                               qrw.conv + 2 * qn, cc.qkv_w, al - size_t(r0) * ab_stride, be - size_t(r0) * ab_stride, ab_stride, qrw.o, vn,
+                               cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s);
+        }
         if (!q4e_gemv_rows(y.gate.type, y.gate.p, mixed, e, qrw.z + R * vn, vn, vn, e, n, s)) return false;
         // sigmoid_z = true (q4e's gate), not the silu(z) of gdn_gate_rows' default
         ops::gdn_gate_rows(qrw.o + R * vn, qrw.z + R * vn, y.ssm_norm, qrw.gated + R * vn, n * cc.n_v_head, cc.gdn_head, cc.eps, s, true);
@@ -1687,10 +1785,12 @@ bool Gpu::Impl::q4e_rows_back(int l, int r0, int n, int g) {
     Q4eClock& ck = Q4eClock::get();
     const int wi = ck.on && ck.nw < 128 ? ck.nw++ : -1;
     if (wi >= 0) (void)cudaEventRecord(ck.w0[wi], s);
-    if (!q4e_wait(Q4e::kDone + 2 * l + g, qq.ctl_d[g], qq.ctl_dev[g], Q4eCtl::kHead + n * nu)) return false;
+    if (!qq.resident) {
+        if (!q4e_wait(Q4e::kDone + 2 * l + g, qq.ctl_d[g], qq.ctl_dev[g], Q4eCtl::kHead + n * nu)) return false;
+        const dim3 gs(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n * nu));
+        q4e_scatter_kernel<<<gs, 256, 0, s>>>(qrw.dn, qrw.dn_hd + P0 * e, qq.ctl_dev[g]->miss_idx, &qq.ctl_dev[g]->n_miss, e);
+    }
     if (wi >= 0) (void)cudaEventRecord(ck.w1[wi], s);
-    const dim3 gs(static_cast<unsigned>((e + 255) / 256), static_cast<unsigned>(n * nu));
-    q4e_scatter_kernel<<<gs, 256, 0, s>>>(qrw.dn, qrw.dn_hd + P0 * e, qq.ctl_dev[g]->miss_idx, &qq.ctl_dev[g]->n_miss, e);
     if (cudaMemsetAsync(qrw.out + R * e, 0, sizeof(float) * size_t(n) * size_t(e), s) != cudaSuccess) return false;
     ops::moe_combine_rows(qrw.out + R * e, qrw.dn, qrw.d_pair + P0, qrw.wts + P0, qrw.shared + R * e, qrw.sg + R, e, nu, n, s);
     ops::hc_combine_rows(qrw.st + R * size_t(hc) * e, qrw.out + R * e, qrw.inj + R * hc, hc, e, n, 1.0f / float(hc), s);
@@ -1703,6 +1803,10 @@ bool Gpu::Impl::q4e_rows_back(int l, int r0, int n, int g) {
 // that picked the same non-resident expert share ONE job, its rows contiguous in the output. The lane runs on while
 // the caller queues the device's next work; q4e_rows_finish joins it.
 bool Gpu::Impl::q4e_rows_submit(int l, int r0, int n, int g, bool last) {
+    if (q.resident) {
+        q.cache_hits += uint64_t(n) * uint64_t(c.n_used);
+        return true;
+    }
     const Cfg& cc = c;
     Q4e& qq = q;
     Layer& y = L[static_cast<size_t>(l)];
@@ -1787,6 +1891,7 @@ bool Gpu::Impl::q4e_rows_submit(int l, int r0, int n, int g, bool last) {
 
 // The second half: the caller helps the lane to its end, and the device's wait opens.
 bool Gpu::Impl::q4e_rows_finish(int l, int g, bool last) {
+    if (q.resident) return true;
     Q4eClock& ck = Q4eClock::get();
     const auto t0 = std::chrono::steady_clock::now();
     if (qrw.n_miss[g] > 0) q.lane->wait();
@@ -1820,6 +1925,8 @@ bool Gpu::Impl::step_q4e(int32_t token, int pos, bool head) {
     // The token, the position and this call's doorbell number reach the kernels through device memory.
     const int32_t args[2] = {token, pos};
     const uint32_t sq = ++qq.seq;
+    if (qq.dry) I.q4e_abort();
+    qq.resident = !qq.dry && I.q4e_resident();   // a dry pass takes the long way: its kernels load too
     if (cudaMemcpyAsync(d_args, args, sizeof args, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync(qq.d_seq, &sq, sizeof sq, cudaMemcpyHostToDevice, s) != cudaSuccess)
         return false;
@@ -1960,19 +2067,20 @@ bool Gpu::Impl::step_q4e(int32_t token, int pos, bool head) {
 bool Gpu::Impl::ensure_q4e_rows() {
     if (!qrw.ready) return false;
     const Cfg& cc = c;
-    if (!qrw.d_args && !(qrw.d_args = dalloc<int32_t>(4))) return false;
+    if (!qrw.d_args && !(qrw.d_args = dalloc<int32_t>(2 * size_t(row_cap)))) return false;  // [token, position]: a group's or a row's
     if (!qrw.Stmp && !(qrw.Stmp = dalloc<float>(size_t(cc.n_v_head) * size_t(cc.gdn_head) * size_t(cc.gdn_head)))) return false;
-    if (!qrw.d_tok && !(qrw.d_tok = dalloc<int32_t>(kQ4eRows))) return false;
+    if (!qrw.d_tok && !(qrw.d_tok = dalloc<int32_t>(size_t(row_cap)))) return false;
+    if (!qrw.d_runs && !(qrw.d_runs = dalloc<uint8_t>(size_t(cc.n_layer_main) * kQ4eBatch * sizeof(ops::RunState)))) return false;
     if (!qrw.attn_scr && !(qrw.attn_scr = dalloc<float>(dec::attn_scratch_floats(n_ctx, kQ4eRows, cc.n_head))))
         return false;
-    if (!qrw.ab && !(qrw.ab = dalloc<float>(size_t(cc.n_layer_main) * size_t(kQ4eRows) * 2 * size_t(cc.dt_rank))))
+    if (!qrw.ab && !(qrw.ab = dalloc<float>(size_t(cc.n_layer_main) * size_t(row_cap) * 2 * size_t(cc.dt_rank))))
         return false;
-    if (!qrw.qkvk && !(qrw.qkvk = dalloc<float>(size_t(cc.n_layer_main) * size_t(kQ4eRows) * size_t(cc.qkv_w))))
+    if (!qrw.qkvk && !(qrw.qkvk = dalloc<float>(size_t(cc.n_layer_main) * size_t(row_cap) * size_t(cc.qkv_w))))
         return false;
     // The MoE half's batch state. The device side is the carve's per-row buffers one row deeper; the host side is
     // pinned, because the ids and the tile come back over PCIe every layer and a pageable D2H makes the driver
     // stage the copy (0.57 ms measured, against 0.1 ms for the stream sync that follows it).
-    const size_t npair = size_t(kQ4eRows) * size_t(cc.n_used);
+    const size_t npair = size_t(row_cap) * size_t(cc.n_used);
     if (!qrw.d_pair && !(qrw.d_pair = dalloc<int32_t>(npair))) return false;
     if (!qrw.d_pair) return false;
     // The combine's pos_of: `dn` is [T * n_used][n_embd] and a pair's index IS its row of it.
@@ -1982,7 +2090,7 @@ bool Gpu::Impl::ensure_q4e_rows() {
         if (cudaMemcpy(qrw.d_pair, ident.data(), npair * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
             return false;
     }
-    if (!qrw.post && (cudaHostAlloc(reinterpret_cast<void**>(&qrw.post), sizeof(float) * size_t(kQ4eRows) * size_t(cc.n_embd),
+    if (!qrw.post && (cudaHostAlloc(reinterpret_cast<void**>(&qrw.post), sizeof(float) * size_t(row_cap) * size_t(cc.n_embd),
                                     cudaHostAllocMapped) != cudaSuccess ||
                       cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.post_d), qrw.post, 0) != cudaSuccess))
         return false;
@@ -1992,23 +2100,14 @@ bool Gpu::Impl::ensure_q4e_rows() {
                           cudaSuccess ||
                       cudaHostGetDevicePointer(reinterpret_cast<void**>(&qrw.dn_hd), qrw.dn_h, 0) != cudaSuccess))
         return false;
-    if (!qrw.d_am && !(qrw.d_am = dalloc<int32_t>(kQ4eRows))) return false;
+    if (!qrw.d_am && !(qrw.d_am = dalloc<int32_t>(size_t(row_cap)))) return false;
     return true;
 }
 
-// gemv over T rows. One batched launch where the input width is a whole number of 256-blocks; otherwise one plain
-// gemv a row, because gemv_cols rejects n_in % 256 != 0 (its kernels index shared memory by block) and has no tail
-// path while plain gemv() does. The geometry guard already requires n_embd % 256 == 0, so this costs nothing on the
-// dense bulk and only covers the two narrow widths q4e actually has: hc_rank and the PLE table's row width.
+// gemv over T rows.
 static bool q4e_gemv_rows(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride,
                           int n_out, int n_in, int T, cudaStream_t s) {
-    if (limbo::cuda::gemv_cols(type, W, x, x_stride, y, y_stride, n_out, n_in, T, false, s)) return true;
-    (void)cudaGetLastError();
-    for (int t = 0; t < T; ++t)
-        if (!limbo::cuda::gemv(type, W, x + static_cast<size_t>(t) * x_stride, y + static_cast<size_t>(t) * y_stride,
-                               n_out, n_in, false, s))
-            return false;
-    return true;
+    return limbo::cuda::gemv_many(type, W, x, x_stride, y, y_stride, n_out, n_in, T, false, s);
 }
 
 // The hyper-connection read over T rows: the five moves of q4e_hc_read with the stack's row pitch where the
@@ -2066,9 +2165,9 @@ bool Gpu::Impl::launch_q4e_commit(int n) {
         if (y.full) continue;  // a full layer's state is the K/V cache, which the prep wrote as the window ran
         // This layer's own alpha/beta slot, already coef'd by the window: re-applying the transform here would
         // apply it twice.
-        const float* al = qrw.ab + static_cast<size_t>(l) * size_t(kQ4eRows) * 2 * size_t(cc.dt_rank);
+        const float* al = qrw.ab + static_cast<size_t>(l) * size_t(row_cap) * 2 * size_t(cc.dt_rank);
         const float* be = al + cc.dt_rank;
-        const float* qkvbuf = qrw.qkvk + static_cast<size_t>(l) * size_t(kQ4eRows) * size_t(cc.qkv_w);
+        const float* qkvbuf = qrw.qkvk + static_cast<size_t>(l) * size_t(row_cap) * size_t(cc.qkv_w);
         ops::conv_silu_rows(qkvbuf, I.hist[static_cast<size_t>(l)], y.conv, qrw.conv, cc.qkv_w, n, s, true);
         ops::head_norm_rows(qrw.conv, cc.qkv_w, qrw.qk, qkn_w, n, 2 * cc.n_k_head, cc.gdn_head, gdn_eps, gdn_scale, s);
         ops::gdn_scan_rows(I.S[static_cast<size_t>(l)], qrw.qk, qkn_w, qrw.conv + 2 * qn, cc.qkv_w, al, be,
@@ -2123,6 +2222,8 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
     // the same dec::attn_prep serves both: its row count was always a parameter).
     const int32_t args[2] = {tokens[0], pos0};
     const uint32_t sq = ++qq.seq;
+    if (qq.dry) I.q4e_abort();
+    qq.resident = !qq.dry && I.q4e_resident();   // a dry pass takes the long way: its kernels load too
     if (cudaMemcpyAsync(qrw.d_args, args, sizeof args, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync(qq.d_seq, &sq, sizeof sq, cudaMemcpyHostToDevice, s) != cudaSuccess)
         return false;
@@ -2237,6 +2338,290 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
                      pos0, qq.cache_hits - h0, qq.cache_lookups - l0, qq.miss_ram - r0, qq.miss_file - f0);
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+// Rows of several slots through all layers in one pass: a run of rows[k] consecutive tokens of slot seq[k] from pos[k] (rows null:
+// one token each). The window's kernels, with one difference: whatever carries a conversation (K/V page table, indexer, conv
+// histories, delta-net state, token window) is taken from the run's own slot. A run of one row advances its state at once; a longer
+// one is a window, and commit_q4e_runs keeps a prefix of it. The weights are read once for the pass; the experts of every row go to
+// the same grouped launches and lane jobs a window's do.
+bool Gpu::Impl::step_q4e_batch(const int* seq, const int32_t* tokens, const int* pos, const int* rows, int n_runs) {
+    Impl& I = *this;
+    const Cfg& cc = c;
+    Q4e& qq = q;
+    cudaStream_t s = stream;
+    const int e = cc.n_embd, hc = qq.hc, pitch = hc * e;
+    if (!I.ensure_q4e_rows() || n_runs < 1 || n_runs > kQ4eBatch || !I.ensure_dec_scratch()) return false;
+    int B = 0;
+    for (int k = 0; k < n_runs; ++k) {
+        const int n = rows ? rows[k] : 1;
+        if (n < 1 || n > kQ4eRows) return false;
+        qrw.runs[k] = Q4eRows::Run{seq[k], B, n, pos[k]};
+        B += n;
+    }
+    qrw.n_runs = n_runs;
+    if (B > row_cap) return false;
+    Q4eClock& ck = Q4eClock::get();
+    const auto t_wall = std::chrono::steady_clock::now();
+    if (ck.on) ck.begin_token();
+    std::vector<int32_t> args(2 * size_t(B));
+    std::array<const int32_t*, kQ4eBatch> hist{};  // a slot's token window: the buffer stays put when slots are swapped
+    std::array<int, kQ4eBatch> ps{};
+    for (int k = 0; k < n_runs; ++k) {
+        const Q4eRows::Run& u = qrw.runs[k];
+        if (u.pos < 0 || u.pos + u.n > n_ctx || !I.select(u.slot) || !I.pages_for(u.pos, u.pos + u.n)) return false;
+        for (int t = 0, b = u.r0; t < u.n; ++t, ++b) {
+            qq.tok_hist[static_cast<size_t>(u.pos + t)] = tokens[b];
+            hist[size_t(b)] = qq.tok_hist.data();
+            args[2 * size_t(b)] = tokens[b];
+            args[2 * size_t(b) + 1] = ps[size_t(b)] = u.pos + t;
+        }
+    }
+    const uint32_t sq = ++qq.seq;
+    if (qq.dry) I.q4e_abort();
+    qq.resident = !qq.dry && I.q4e_resident();   // a dry pass takes the long way: its kernels load too
+    if (cudaMemcpyAsync(qrw.d_args, args.data(), args.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(qq.d_seq, &sq, sizeof sq, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(qrw.d_tok, tokens, sizeof(int32_t) * size_t(B), cudaMemcpyHostToDevice, s) != cudaSuccess)
+        return false;
+    bool has_ple = false;
+    for (const Layer& y : I.L)
+        if (y.ple_key.p) has_ple = true;
+    const int pb = int(sq & 1u);
+    std::future<void> ple_rows;
+    if (has_ple) {
+        std::array<int32_t, kQ4eBatch> tk{};
+        for (int b = 0; b < B; ++b) tk[size_t(b)] = tokens[b];
+        ple_rows = std::async(std::launch::async, [&I, tk, ps, hist, B, pb, sq]() {
+            const int ew = I.q.n_heads * I.q.np;
+            for (int b = 0; b < B; ++b)
+                I.q4e_ple_rows(tk[size_t(b)], ps[size_t(b)], I.q.emb_h[pb] + size_t(b) * size_t(ew), true, hist[size_t(b)]);
+            __atomic_store_n(I.q.flag_h + Q4e::kPle + pb, sq, __ATOMIC_RELEASE);
+        });
+    }
+    if (!embed_rows(I.embd.type, I.embd.p, qrw.d_tok, B, qrw.x, e, s)) return false;
+    for (int b = 0; b < B; ++b) ops::stack_fill(qrw.st + size_t(b) * pitch, qrw.x + size_t(b) * e, hc, e, s);
+    if (!qq.eheat.empty())
+        for (int b = 0; b < B; ++b) I.q4e_cache_decay();
+
+    auto fail = [&]() {
+        I.q4e_abort();
+        return false;
+    };
+    if (!I.q4e_run_table(nullptr)) return false;
+    // the window's two groups, device and lane taking turns; the lane takes 16 rows a group, so a wider batch must split -- between
+    // two runs, never inside one. No lane, no groups.
+    const int nl = cc.n_layer_main;
+    bool split = !qq.resident && (B > cpu::kMaxRows || (qq.split_min > 0 && B >= qq.split_min));
+    int a = B;
+    for (int k = 1; split && k < n_runs; ++k)
+        if (std::abs(qrw.runs[k].r0 - (B + 1) / 2) < std::abs(a - (B + 1) / 2)) a = qrw.runs[k].r0;
+    split = split && a < B;
+    if (!qq.resident && (a > cpu::kMaxRows || B - a > cpu::kMaxRows)) return false;
+    auto front = [&](int l, int r0, int n, int g) { return I.q4e_rows_front(l, r0, n, g, B, 0, true, split, pb, true); };
+    if (!split) {
+        for (int l = 0; l < nl; ++l) {
+            if (l > 0 && !I.q4e_rows_submit(l - 1, 0, B, 0, true)) return fail();
+            if (!front(l, 0, B, 0) || !I.q4e_rows_back(l, 0, B, 0)) return fail();
+            if (l > 0 && !I.q4e_rows_finish(l - 1, 0, true)) return fail();
+        }
+        if (!I.q4e_rows_submit(nl - 1, 0, B, 0, true)) return fail();
+    } else {
+        if (!front(0, 0, a, 0) || !front(0, a, B - a, 1)) return fail();
+        for (int l = 1; l < nl; ++l) {
+            if (!I.q4e_rows_submit(l - 1, 0, a, 0, false) || !I.q4e_rows_back(l - 1, 0, a, 0) || !front(l, 0, a, 0) ||
+                !I.q4e_rows_finish(l - 1, 0, false))
+                return fail();
+            if (!I.q4e_rows_submit(l - 1, a, B - a, 1, true) || !I.q4e_rows_back(l - 1, a, B - a, 1) || !front(l, a, B - a, 1) ||
+                !I.q4e_rows_finish(l - 1, 1, true))
+                return fail();
+        }
+        if (!I.q4e_rows_submit(nl - 1, 0, a, 0, false) || !I.q4e_rows_back(nl - 1, 0, a, 0) || !I.q4e_rows_finish(nl - 1, 0, false) ||
+            !I.q4e_rows_submit(nl - 1, a, B - a, 1, true))
+            return fail();
+        if (!I.q4e_rows_back(nl - 1, a, B - a, 1)) return fail();
+    }
+    if (!I.q4e_hc_read_rows(qq.head_hc, qrw.st, B)) return fail();
+    if (!q4e_gemv_rows(I.head.type, I.head.p, qrw.mixed, e, qrw.logits, cc.n_vocab, cc.n_vocab, e, B, s)) return fail();
+    if (!I.q4e_rows_finish(nl - 1, split ? 1 : 0, true)) return fail();
+    if (!I.q4e_end()) return false;
+    qrw.pos0 = 0;
+    qrw.last_T = 0;  // no window to commit or to draft from
+    qrw.pending = 0;
+    if (ck.on) {
+        (void)cudaStreamSynchronize(s);
+        char what[16];
+        std::snprintf(what, sizeof what, "b%d", B);
+        ck.end_token(nl, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall).count(), what, pos[0],
+                     0, 0, 0, 0);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// The runs whose rows lie in [r0, r0 + n): contiguous in the table.
+void Gpu::Impl::q4e_group_runs(int r0, int n, int* k0, int* nk) const {
+    *k0 = 0, *nk = 0;
+    for (int k = 0; k < qrw.n_runs; ++k) {
+        if (qrw.runs[k].r0 < r0) ++*k0;
+        else if (qrw.runs[k].r0 < r0 + n) ++*nk;
+    }
+}
+
+// Every layer's state pointers of the batch's runs, to the device. keep null: the pass's table (a run of one row moves its state
+// as it runs); else the commit's: only the longer runs with rows to keep, packed.
+bool Gpu::Impl::q4e_run_table(const int* keep) {
+    const int nl = c.n_layer_main;
+    std::vector<ops::RunState> t(size_t(nl) * kQ4eBatch);
+    int at = 0;
+    for (int k = 0; k < qrw.n_runs; ++k) {
+        const Q4eRows::Run& u = qrw.runs[k];
+        if (keep && (u.n == 1 || keep[k] == 0)) continue;
+        const bool cur = u.slot == st.cur;
+        const Slot& sl = st.slots[size_t(u.slot)];
+        for (int l = 0; l < nl; ++l)
+            t[size_t(l) * kQ4eBatch + at] = ops::RunState{(cur ? S : sl.S)[size_t(l)], (cur ? hist : sl.hist)[size_t(l)], u.r0,
+                                                          keep ? keep[k] : u.n, keep ? 1 : int(u.n == 1), 0};
+        ++at;
+    }
+    return cudaMemcpyAsync(qrw.d_runs, t.data(), t.size() * sizeof(ops::RunState), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+}
+
+// The kept prefix of every run that was a window: its slot's histories and recurrence advance by those rows, from the inputs the
+// pass left. keep[k] = rows of run k that stand (a run of one row advanced as it ran).
+bool Gpu::Impl::commit_q4e_runs(const int* keep) {
+    const Cfg& cc = c;
+    Q4e& qq = q;
+    cudaStream_t s = stream;
+    const int qn = cc.n_k_head * cc.gdn_head, qkn_w = 2 * qn, vn = cc.n_v_head * cc.gdn_head, pitch = qq.hc * cc.n_embd;
+    const float gdn_scale = static_cast<float>(1.0 / std::sqrt(double(cc.gdn_head)));
+    const float gdn_eps = static_cast<float>(cc.eps / cc.gdn_head);
+    int B = 0, nk = 0;
+    for (int k = 0; k < qrw.n_runs; ++k) {
+        const Q4eRows::Run& u = qrw.runs[k];
+        B = u.r0 + u.n;
+        if (u.n == 1 || keep[k] == 0) continue;
+        if (keep[k] < 0 || keep[k] > u.n) return false;
+        ++nk;
+    }
+    if (nk == 0) return true;
+    if (!q4e_run_table(keep)) return false;
+    for (int l = 0; l < cc.n_layer_main; ++l) {
+        Layer& y = L[static_cast<size_t>(l)];
+        if (y.ple_key.p)
+            for (int k = 0; k < qrw.n_runs; ++k) {
+                const Q4eRows::Run& u = qrw.runs[k];
+                if (u.n == 1 || keep[k] == 0 || !select(u.slot) || !qq.phist) continue;
+                ops::ple_conv_silu_rows(qrw.pnrm + size_t(u.r0) * pitch, qq.phist, y.ple_conv, qrw.pconv + size_t(u.r0) * pitch, pitch,
+                                        qq.kern, qq.ngram, keep[k], s);
+            }
+        if (y.full) continue;  // its state is the K/V cache
+        const ops::RunState* rs = static_cast<const ops::RunState*>(qrw.d_runs) + size_t(l) * kQ4eBatch;
+        const float* al = qrw.ab + size_t(l) * size_t(row_cap) * 2 * size_t(cc.dt_rank);  // coef'd by the pass
+        const float* qkvbuf = qrw.qkvk + size_t(l) * size_t(row_cap) * size_t(cc.qkv_w);
+        ops::conv_silu_runs(rs, nk, qkvbuf, y.conv, qrw.conv, cc.qkv_w, s);
+        ops::head_norm_rows(qrw.conv, cc.qkv_w, qrw.qk, qkn_w, B, 2 * cc.n_k_head, cc.gdn_head, gdn_eps, gdn_scale, s);
+        ops::gdn_scan_runs(rs, nk, qrw.qk, qkn_w, qrw.conv + 2 * qn, cc.qkv_w, al, al + cc.dt_rank, 2 * cc.dt_rank, qrw.o, vn,
+                           cc.n_v_head, cc.n_k_head, cc.gdn_head, cc.dt_rank, gdn_scale, s);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Every decode kernel launched once with no wait spinning: a kernel's first launch blocks until the context is idle, so one
+// first launched behind a doorbell wait stalls the pass. The caller resets the device state.
+bool Gpu::q4e_warm() {
+    Impl& I = *p_;
+    if (!I.q4e) return true;
+    int32_t tok[Impl::kQ4eBatch];
+    int seq[Impl::kQ4eBatch], pos[Impl::kQ4eBatch];
+    for (int i = 0; i < Impl::kQ4eBatch; ++i) tok[i] = 220, seq[i] = 0, pos[i] = i;
+    I.q.dry = true;
+    bool ok = I.step_q4e(tok[0], 0, true);
+    for (int T = 1; ok && T <= std::min(Impl::kQ4eRows, n_ctx()); ++T) ok = q4e_step_rows(tok, T, 0, false) && q4e_commit(T);
+    if (ok && I.qrw.ready) ok = I.step_q4e_batch(seq, tok, pos, nullptr, std::min(I.row_cap, n_ctx()));
+    ok = ok && cudaStreamSynchronize(I.stream) == cudaSuccess;
+    I.q.dry = false;
+    return ok;
+}
+
+int Gpu::batch_max() const {
+    if (p_->q4e) return p_->qrw.ready ? p_->row_cap : 1;
+    return p_->rw.ready ? p_->row_cap : 1;   // the rows workspace
+}
+
+bool Gpu::step_batch(const int* seq, const int32_t* tokens, const int* pos, int n) {
+    Impl& I = *p_;
+    if (!seq || !tokens || !pos) return false;
+    return I.q4e ? I.step_q4e_batch(seq, tokens, pos, nullptr, n) : I.step_rows_runs(seq, tokens, pos, nullptr, n) && I.commit_rows_runs(nullptr);
+}
+
+// Rows a pass may fill with guesses. With the lane on, two groups of 16 cut between runs of up to 8 rows: 25 always cuts.
+int Gpu::runs_max() const { return p_->q4e && !p_->q4e_resident() ? std::min(batch_max(), 2 * cpu::kMaxRows - Impl::kQ4eRows + 1) : batch_max(); }
+
+bool Gpu::runs_ok() const { return p_->q4e ? p_->qrw.ready : p_->rw.ready; }
+
+bool Gpu::step_runs(const int* seq, const int32_t* tokens, const int* pos, const int* rows, int n_runs) {
+    if (!runs_ok() || !seq || !tokens || !pos || !rows) return false;
+    return p_->q4e ? p_->step_q4e_batch(seq, tokens, pos, rows, n_runs) : p_->step_rows_runs(seq, tokens, pos, rows, n_runs);
+}
+
+bool Gpu::commit_runs(const int* keep) {
+    if (!runs_ok() || !keep) return false;
+    return p_->q4e ? p_->commit_q4e_runs(keep) : p_->commit_rows_runs(keep);
+}
+
+bool Gpu::batch_argmax(int32_t* out, int n) {
+    Impl& I = *p_;
+    if (!I.q4e) return argmax_rows(out, n);
+    if (!I.qrw.ready || !out || n < 1 || n > I.row_cap) return false;
+    ops::argmax_rows(I.qrw.logits, I.c.n_vocab, n, I.qrw.d_am, I.stream);
+    if (cudaMemcpyAsync(out, I.qrw.d_am, size_t(n) * sizeof(int32_t), cudaMemcpyDeviceToHost, I.stream) != cudaSuccess) return false;
+    return cudaStreamSynchronize(I.stream) == cudaSuccess;
+}
+
+bool Gpu::batch_logits(int row, float* out) {
+    Impl& I = *p_;
+    const float* all = I.q4e ? (I.qrw.ready ? I.qrw.logits : nullptr) : (I.rw.ready ? I.rw.logits : nullptr);
+    if (!all || !out || row < 0 || row >= batch_max()) return false;
+    if (cudaMemcpyAsync(out, all + size_t(row) * size_t(I.c.n_vocab), size_t(I.c.n_vocab) * sizeof(float), cudaMemcpyDeviceToHost,
+                        I.stream) != cudaSuccess)
+        return false;
+    return cudaStreamSynchronize(I.stream) == cudaSuccess;
+}
+
+Gpu::ExpertAudit Gpu::q4e_expert_audit() {
+    Impl& I = *p_;
+    Impl::Q4e& qq = I.q;
+    ExpertAudit a;
+    if (!I.q4e) return a;
+    (void)cudaStreamSynchronize(I.stream);
+    I.q4e_pr_drain();
+    std::vector<uint8_t> h;
+    for (int l = 0; l < int(qq.slab.size()); ++l) {
+        const Impl::Q4e::Slab& s = qq.slab[size_t(l)];
+        const Layer& y = I.L[size_t(l)];
+        auto same = [&](const uint8_t* b, int32_t e) {
+            const size_t ex = size_t(e);
+            return std::memcmp(b, y.geh.p + ex * y.ge_bytes, y.ge_bytes) == 0 && std::memcmp(b + s.ge, y.ueh.p + ex * y.ge_bytes, y.ge_bytes) == 0 &&
+                   std::memcmp(b + 2 * s.ge, y.deh.p + ex * y.de_bytes, y.de_bytes) == 0;
+        };
+        h.resize(s.blob);
+        for (int t = 0; t < s.n_slots; ++t) {
+            const int32_t e = s.expert_of[size_t(t)];
+            if (e < 0) continue;
+            if (cudaMemcpy(h.data(), s.base + uint64_t(t) * s.blob, s.blob, cudaMemcpyDeviceToHost) != cudaSuccess) return a;
+            ++a.vram;
+            a.vram_bad += !same(h.data(), e);
+            a.table_bad += s.slot_of[size_t(e)] != t;
+        }
+        for (int t = 0; t < s.ram_slots; ++t) {
+            const int32_t e = s.ram_expert_of[size_t(t)];
+            if (e < 0 || !s.ram_ready[size_t(t)]) continue;
+            ++a.ram;
+            a.ram_bad += !same(s.ram_ptr[size_t(t)], e);
+            a.table_bad += s.ram_slot_of[size_t(e)] != t;
+        }
+    }
+    return a;
 }
 
 // The public face of the window (include/limbo/cuda/gpu.hpp). The window's rows live in its own workspace, which

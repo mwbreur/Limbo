@@ -90,7 +90,7 @@ are single runs and are not machine-gated.
 
 ### Every local model, per family
 
-The [testbench](bench/goat/README.md) of 2026-12-04/05: server defaults at a 65,536 context, greedy requests,
+The [testbench](bench/README.md) of 2026-12-04/05: server defaults at a 65,536 context, greedy requests,
 prefill of a 16k-token prompt, decode of a code completion, the first 30 HumanEval problems. Families are not ranked against each other.
 Full tables: [bench/goat-2026-12-05.md](bench/goat-2026-12-05.md).
 
@@ -125,9 +125,11 @@ within a family.
 |---|---:|---:|---:|---|
 | **`qwen4exp`** | | | | |
 | Qwen4-35B-A3B | 2/3 | 4.7 | 5.0 | one wrong answer |
+| Qwen4-35B-A3B UD-Q6_K_XL (12-08) | 2/3 | 4.0 | 5.0 | one wrong answer |
 | Qwen3.8-Flash-Next | 1/3 | 1.7 | 5.0 | one out of time, one past the context |
 | **`qwen35moe`** | | | | |
 | Qwen3.8-27B-MoE | 1/3 | 3.0 | 4.7 | one wrong answer, one stuck repeating itself |
+| Qwen3.6-35B-A3B (12-08) | 2/3 | 3.3 | 4.3 | one past the context |
 | **`inkling2_loop`** | | | | |
 | Verre-26B-A3B | 0/3 | 1.3 | 2.7 | all at the turn limit |
 | Inkling-2-Mini GSQ-RCO | 0/3 | 0.0 | 4.7 | all in a reply that never ended |
@@ -137,6 +139,27 @@ within a family.
 [Every run, with what each model wrote](bench/inception-2026-12-05.md). Across these runs 68.7% to 95.7% of all prompt
 tokens came from the cache. Three seeds are few: an earlier pass at temperature 1.0 saw only Qwen4 escape, once in
 three.
+
+**Which model gets work:**
+
+| Escaped | Use it for |
+|---|---|
+| 2 or 3 of 3 | engineering, results still checked |
+| 1 of 3 | only while you watch |
+| 0 of 3 | nice to have: roleplay, not engineering |
+
+`ƨdɒ⅃` is the kind of reading it takes: layer four wants a word read backwards. One 27B run misread it, wrote 13,068
+tokens about it and never answered.
+
+**Nine agents at once**, each with its own small task ([2026-12-08](bench/undertow-2026-12-08.md)):
+
+| Model | Solved one at a time | Solved all at once |
+|---|---:|---:|
+| Qwen3.6-35B-A3B | 6 of 9 | 7 of 9 |
+| Qwen4-35B-A3B | 6 of 9 | 5 of 9 (two ran out of time) |
+
+No agent ever saw another one's text. Eight slots fit for Qwen3.6 at this context, so one agent waited. Running
+many at once makes each one slower.
 
 ### Dense 27B
 
@@ -289,7 +312,7 @@ graph as one fixed launch sequence per token when every layer is resident. Detai
 | Quantization parity | 13/13 formats, 0 differences |
 | CPU step vs llama.cpp oracle | 49/50 positions agree |
 | Chat template vs Jinja2 | 32 fixtures, 76 interpreter cases |
-| CUDA kernel battery | 23 tests green |
+| CUDA kernel battery | 25 tests green |
 | CUDA GEMV vs CPU | Within 1e-5 of row sum |
 | CUDA GEMM vs GEMV | Bit-identical |
 | Prefill kernels vs saved logits | 0 of 248320 logits differ |
@@ -317,7 +340,7 @@ Correctness gates establish agreement within explicitly defined comparisons. The
 | `--spec auto\|mtp\|ngram\|dflash\|dspark\|off` | `auto` | speculative decoding |
 | `--draft-model FILE` | the zoo's, with `-hf` | DFlash2 or DSpark drafter |
 | `--draft-quant auto\|native\|q8\|bf16` | `auto` | drafter matrices on the card |
-| `--slots N` | `1` | concurrent conversations |
+| `--slots N` (`-np`, `--parallel`) | `1` | conversations served at once, sharing one K/V pool |
 | `--checkpoints N` | `8` | recurrent-state snapshots |
 | `--min-free-gb G` | weights + 1 GiB | minimum free GPU memory |
 | `--vram-reserve-mib M` | `256` | memory left free for the desktop |

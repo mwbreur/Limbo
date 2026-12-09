@@ -49,9 +49,9 @@ bool rmsnorm_quant(const float* x, const float* w, float* y, int rows, int n, fl
 // (same T, n_in = K, nt); y is [T][n_out]. n_in % 128 == 0.
 // Decode products of IQ3_S/IQ2_S/Q6_K/Q4_K/Q5_K on a frag_reserve'd stream go through the fragment kernel (1..16 rows, one cost);
 // false: not taken, the caller runs the FP32 kernel.
-bool frag_reserve(cudaStream_t s, std::string* err);
+bool frag_reserve(cudaStream_t s, std::string* err, bool wide_only = false);
 void frag_release(cudaStream_t s);
-bool frag_takes(uint32_t type, int n_in, cudaStream_t s);
+bool frag_takes(uint32_t type, int n_in, int n_out, cudaStream_t s);
 bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s);
 bool frag_swiglu(uint32_t type, const void* W, const float* g, const float* u, float* y, int n_out, int n_in, bool accumulate,

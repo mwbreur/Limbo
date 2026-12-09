@@ -6,9 +6,8 @@ It answers Ariadne over one OpenAI-compatible HTTP hop. No donor code is linked 
 (`docs/CLEANROOM.md`). Each donor is read once into its own spec, `docs/donors/*.md`, and those
 specs, with their `path:line` provenance, are the only input the implementation uses.
 
-Status 2026-11-19: design. No engine code yet. This file is the plan of record. Every wave below
-ends at a gate that is measured on the desktop. The next wave does not start until that gate is
-green.
+Written 2026-11-19, before any engine code, and kept as the record of the design; the current state is in the README.
+Every wave below ends at a gate that is measured on the desktop.
 
 ---
 

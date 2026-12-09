@@ -162,7 +162,7 @@ static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4
 // GEOMETRY-REFUSAL-END
 
 std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err, KvFormat kv_fmt, int pool_pages,
-                               bool q4e_mtp) {
+                               bool q4e_mtp, int slots) {
     std::unique_ptr<Gpu> g(new Gpu());
     g->p_ = std::make_unique<Impl>();
     Impl& I = *g->p_;
@@ -194,6 +194,7 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         return nullptr;
     }
     I.q4e = q4e;
+    if (!q4e) I.row_cap = slots > 1 ? dec::kPassMax : dec::kMaxRows;
     c.n_layer_main = geo.n_layer_main > 0 ? geo.n_layer_main : geo.n_layer;
     c.n_embd = geo.n_embd;
     c.n_head = geo.n_head;
@@ -256,10 +257,10 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
     cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
     CU_TRY(cudaStreamCreateWithPriority(&I.stream, cudaStreamDefault, prio_hi), "cudaStreamCreate");
     CU_TRY(cudaStreamCreateWithPriority(&I.stream2, cudaStreamDefault, prio_lo), "cudaStreamCreate");
-    // fragment-kernel decode products (gemm.cu); not qwen4exp: its many small products made a step 47 -> 57 ms
-    if (!I.q4e) {
+    // fragment-kernel decode products (gemm.cu); qwen4exp's small ones are slower there, so it takes only the wide ones
+    {
         std::string ferr;
-        if (!frag_reserve(I.stream, &ferr) || !frag_reserve(I.stream2, &ferr)) {
+        if (!frag_reserve(I.stream, &ferr, I.q4e) || !frag_reserve(I.stream2, &ferr, I.q4e)) {
             if (err) *err = "gpu: " + ferr;
             return nullptr;
         }
@@ -706,12 +707,15 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         I.q.lane = cpu::Lane::create(lcfg, err);
         if (!I.q.lane) return nullptr;
         I.q.tok_hist.assign(size_t(n_ctx), -1);
-        // The verify window's workspace: one buffer per row-bearing tensor, `kQ4eRows` rows deep, row t
+        // a batch is a row a slot, and spare rows for guesses: the lane's two groups take 16 rows each, the miss table a group's 256 pairs
+        I.row_cap = std::clamp(slots > 1 ? std::max(2 * Impl::kQ4eRows, 2 * slots) : slots, Impl::kQ4eRows,
+                               std::max(Impl::kQ4eRows, std::min(Impl::kQ4eBatch, Impl::kQ4ePairs / std::max(1, c.n_used))));
+        // The verify window's workspace: one buffer per row-bearing tensor, `row_cap` rows deep, row t
         // contiguous. Its own carve rather than the single-row scratch, so a window cannot move a number a
         // single token produced. The PLE conv's history is one row's worth shared across the window's rows, and
         // the logits are the one big item (kQ4eRows x n_vocab), because a window decides acceptance from all T.
         {
-            const size_t E = size_t(c.n_embd), hc = size_t(I.q.hc), hcd = hc * E, R = size_t(Impl::kQ4eRows);
+            const size_t E = size_t(c.n_embd), hc = size_t(I.q.hc), hcd = hc * E, R = size_t(I.row_cap);
             const size_t phist_n = size_t(I.q.kern - 1) * size_t(I.q.ngram) * hcd;
             const size_t ffe = std::max(size_t(c.n_used) * size_t(c.n_ff_exp), size_t(c.n_ff));
             struct RW {
@@ -758,7 +762,7 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
                 *r.dst = base + at;
                 at += (r.per_row * (r.rows ? R : 1) + 63) / 64 * 64;
             }
-            I.qrw.ids = I.dalloc<int32_t>(size_t(Impl::kQ4eRows) * size_t(c.n_used));
+            I.qrw.ids = I.dalloc<int32_t>(size_t(I.row_cap) * size_t(c.n_used));
             if (!I.qrw.ids) {
                 if (err) *err = "gpu: cannot allocate the verify window's expert ids";
                 return nullptr;
@@ -805,6 +809,11 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
             vram_budget = vram_budget > pf ? vram_budget - pf : 0;
             I.q.mtp_reserve = pf;   // the block the backend then loads is measured against this (gpu_backend.cu)
         }
+        // more slots than one: their state and the checkpoints the server takes (two a slot, eight at least) come after the slab too
+        if (slots > 1) {
+            const uint64_t extra = uint64_t(slots - 1) * I.st.slot_bytes + uint64_t(std::max(8, 2 * slots)) * I.st.snap_bytes;
+            vram_budget = vram_budget > extra ? vram_budget - extra : 0;
+        }
         if (const char* g = std::getenv("LIMBO_Q4E_CACHE_GB")) vram_budget = uint64_t(std::atof(g) * 1e9);
         // The RAM tier: by default the complement of the VRAM slab, as far as the box can pin it (q4e_cache_open).
         uint64_t ram_budget = UINT64_MAX;
@@ -833,6 +842,13 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         if (!I.q4e_cache_open(vram_budget, ram_budget, err)) return nullptr;
     }
     g->reset();
+    if (q4e) {
+        if (!g->q4e_warm()) {
+            if (err) *err = "gpu: the warm-up pass failed";
+            return nullptr;
+        }
+        g->reset();
+    }
     CU_TRY(cudaStreamSynchronize(I.stream), "init");
     // the weights are on the card (or in the RAM tier): the mapping's pages the load touched go back to the page cache
     if (q4e) m.drop_resident();

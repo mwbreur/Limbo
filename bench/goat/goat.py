@@ -12,8 +12,10 @@ Stages, one server per (model, arm):
     boot       time to ready, card and host memory, where the experts went
     speed      prefill at three depths, decode on code / prose / tool prompts, and a repeat-this-file run
     cache      a six-turn conversation over one document, then a fresh one over the same document
+    load       a boot with --slots 8: several requests at once (LOAD_RUNS), total and per-request tokens a second
     quality    HumanEval, the same first N problems for every member of a family, greedy; code runs in Podman
     inception  three seeded dreams through the Ariadne agent (inception.py)
+    undertow   a boot with --slots N: the N rooms below the shore, one after another and then all at once
     experts    qwen4exp only: a second boot with LIMBO_Q4E_TIME=1 for the share of expert lookups already on the card
 
 The card is shared with nobody: a run waits while another process holds it and never stops one.
@@ -30,7 +32,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,7 +44,10 @@ import humaneval as he          # noqa: E402
 import inception                # noqa: E402
 import specbench as sb          # noqa: E402
 
-STAGES = ("speed", "cache", "quality", "inception", "experts")
+STAGES = ("speed", "load", "cache", "quality", "inception", "undertow", "experts")
+# requests at once, what they ask for ("mix": code, prose and tool prompts; "copy": write a file out again), temperature
+LOAD_RUNS = ((1, "mix", 0.0), (2, "mix", 0.0), (4, "mix", 0.0), (8, "mix", 0.0), (8, "mix", 0.7), (2, "copy", 0.0), (4, "copy", 0.0))
+LOAD_SLOTS = max(n for n, _, _ in LOAD_RUNS)
 SEEDS = (1, 2, 3)
 
 # --------------------------------------------------------------------------- #
@@ -161,11 +168,12 @@ def residency(log: str) -> float | None:
 # --------------------------------------------------------------------------- #
 
 
-def ask(server: Server, family: dict, prompt: str, max_tokens: int, timeout: float, messages: list | None = None) -> dict:
+def ask(server: Server, family: dict, prompt: str, max_tokens: int, timeout: float, messages: list | None = None,
+        temperature: float = 0.0) -> dict:
     extra = {"chat_template_kwargs": {"reasoning_effort": family["effort"]}}
     if messages is not None:
         extra["messages"] = messages
-    r = sb.completion(server.base, prompt, max_tokens, 0.0, timeout, extra)
+    r = sb.completion(server.base, prompt, max_tokens, temperature, timeout, extra)
     if not server.alive():
         raise RuntimeError("the server died: " + server.text()[-1500:])
     return r
@@ -198,6 +206,46 @@ def stage_speed(server: Server, family: dict) -> dict:
     r = ask(server, family, f"{nonce()}Repeat this file back exactly, inside one code block, with nothing else:\n```cpp\n{source}\n```", 1600, 900)
     out["repeat"] = {"tok_s": r["eval_tps"], "tokens": r["output_tokens"], "drafts": drafts(server.text()[mark:])}
     return out
+
+
+def copy_job(i: int) -> str:
+    """A different source file for every request, to be written out again: what an agent's edit looks like to a drafter."""
+    files = sorted((REPO / "src").glob("*.cpp"), key=lambda p: -p.stat().st_size)
+    lines = files[i % len(files)].read_text(errors="replace").splitlines()[40:130]
+    return f"Repeat this file back exactly, inside one code block, with nothing else:\n```cpp\n" + "\n".join(lines) + "\n```"
+
+
+def stage_load(server: Server, family: dict) -> dict:
+    texts = list(sb.load_profiles("code,prose,tools").values())
+    ask(server, family, "Reply with OK.", 8, 900)
+    levels = []
+    for n, kind, temperature in LOAD_RUNS:
+        got: list = [None] * n
+        prompts = [nonce() + (copy_job(i) if kind == "copy" else texts[i % len(texts)]) for i in range(n)]
+
+        def one(i: int) -> None:
+            if kind == "copy":     # no thinking first: the reply is the file
+                got[i] = sb.completion(server.base, prompts[i], 600, temperature, 900, {"chat_template_kwargs": {"enable_thinking": False}})
+            else:
+                got[i] = ask(server, family, prompts[i], 256, 900, temperature=temperature)
+
+        mark = len(server.text())
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        t0 = time.time()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        wall = time.time() - t0
+        if not all(got):
+            raise RuntimeError(f"a request of {n} at once failed")
+        tokens = sum(r["output_tokens"] for r in got)
+        levels.append({"at_once": n, "kind": kind, "temperature": temperature, "tokens": tokens, "wall_s": round(wall, 2),
+                       "total_tok_s": round(tokens / wall, 1), "each_tok_s": round(statistics.median(r["eval_tps"] or 0 for r in got), 1),
+                       "first_token_s": round(max(r["ttft"] or 0 for r in got), 2), "drafts": drafts(server.text()[mark:])})
+        print(f"      {n} at once, {kind}, temperature {temperature}: {levels[-1]['total_tok_s']} tok/s together, "
+              f"{levels[-1]['each_tok_s']} each", flush=True)
+    return {"levels": levels}
 
 
 QUESTIONS = ("What is this code for, in two sentences?", "Name three functions in it and say what each returns.",
@@ -305,7 +353,7 @@ def run_arm(args, family: dict, model: dict, arm: dict, path: str) -> None:
         flags.append(f)
     print(f"\n== {family['id']} / {model['id']} / {arm['id']}: {', '.join(todo)}", flush=True)
     boot_timeout = model.get("boot_timeout", 400)
-    main_stages = [s for s in todo if s != "experts"]
+    main_stages = [s for s in todo if s not in ("load", "undertow", "experts")]
     if main_stages:
         try:
             with Server(args, path, family["ctx"], flags, outdir / "server.log", boot_timeout) as server:
@@ -336,6 +384,33 @@ def run_arm(args, family: dict, model: dict, arm: dict, path: str) -> None:
             (outdir / "boot.failed").write_text(f"{type(e).__name__}: {e}"[:3000])
             print(f"   boot FAILED: {str(e)[-400:]}", flush=True)
             return
+    if "load" in todo:
+        try:
+            ctx = min(family["ctx"], 32768)   # short requests: the room goes to slots, not to a long conversation
+            with Server(args, path, ctx, flags + ["--slots", str(LOAD_SLOTS)], outdir / "load.log", boot_timeout) as server:
+                data = {"slots": len(json.load(urllib.request.urlopen(server.base + "/slots", timeout=60)))} | stage_load(server, family)
+            (outdir / "load.failed").unlink(missing_ok=True)
+            save(outdir / "load.json", data)
+        except Exception as e:
+            (outdir / "load.failed").write_text(f"{type(e).__name__}: {e}"[:3000])
+            print(f"   load FAILED: {str(e)[-300:]}", flush=True)
+    if "undertow" in todo:
+        n = args.dreamers
+        try:
+            with Server(args, path, family["ctx"], flags + ["--slots", str(n)], outdir / "undertow.log", boot_timeout) as server:
+                data = {"slots": len(json.load(urllib.request.urlopen(server.base + "/slots", timeout=60)))}
+                for label, together in (("alone", False), ("together", True)):
+                    r = inception.undertow(args.undertow_seed, n, server.port, outdir / f"undertow-{label}", Path(args.agent), family["effort"],
+                                           timeout=args.dream_timeout, together=together)
+                    if not server.alive():
+                        raise RuntimeError("the server died below the shore: " + server.text()[-1500:])
+                    data[label] = r
+                    print(f"      undertow {label}: {r['back']}/{n} back, bled {r['bled']}, {r['wall_s']:.0f} s, {r['tok_s']} tok/s", flush=True)
+            (outdir / "undertow.failed").unlink(missing_ok=True)
+            save(outdir / "undertow.json", data)
+        except Exception as e:
+            (outdir / "undertow.failed").write_text(f"{type(e).__name__}: {e}"[:3000])
+            print(f"   undertow FAILED: {str(e)[-300:]}", flush=True)
     if "experts" in todo:
         try:
             with Server(args, path, family["ctx"], flags, outdir / "experts.log", boot_timeout, {"LIMBO_Q4E_TIME": "1"}) as server:
@@ -406,7 +481,7 @@ def report(out: Path) -> str:
     header = load(out / "header.json")
     reg = header["registry"]
     m = header["machine"]
-    lines = ["# Who survives limbo", "",
+    lines = ["# Limbo testbench", "",
              f"{header['started']} · {m.get('gpu')} · {m.get('cpu')} · {m.get('ram')} · repo {m.get('repo_head')} · server built {header['server_built']}", "",
              "Every comparison stays inside one architecture family. `·` is not measured. Each number is one run on one machine; "
              f"every request is greedy (temperature 0). Quality is HumanEval on the family's first N problems, the dreams are seeds {', '.join(map(str, header['seeds']))}.", ""]
@@ -439,6 +514,10 @@ def report(out: Path) -> str:
             lines += ["### Speed (tok/s)", "", table(["model · arm", "prefill 512", "prefill 4k", "prefill 16k", "decode code", "decode prose", "decode tools", "repeat a file", "drafts kept"], [
                 [a["name"], *[num(pf(a, i), digits=0) for i in range(3)], *[num(dc(a, k)) for k in ("code", "prose", "tools")], num(a["speed"]["repeat"]["tok_s"]),
                  num((a["speed"]["repeat"]["drafts"] or {}).get("pct"), " %")] for a in sp])]
+        lo = [a for a in arms if a["load"]]
+        if lo:
+            lines += ["### Several requests at once (tok/s together / each)", "", table(["model · arm", "slots", *[f"{n} {'copying' if k == 'copy' else 'sampled' if t else 'at once'}" for n, k, t in LOAD_RUNS]], [
+                [a["name"], str(a["load"]["slots"]), *[f"{lv['total_tok_s']} / {lv['each_tok_s']}" for lv in a["load"]["levels"]]] for a in lo])]
         ca = [a for a in arms if a["cache"] or a["experts"]]
         if ca:
             lines += ["### Caches", "", table(["model · arm", "prefix hit, turns 2-6", "new chat, same document", "first answer s: cold", "new chat", "experts on the card"], [
@@ -458,6 +537,13 @@ def report(out: Path) -> str:
                  num(a["inception"].get("mean_named"), digits=2), num(a["inception"].get("mean_layer"), digits=2),
                  num(a["inception"]["lured"]), num(a["inception"]["projections_believed"]), num(a["inception"].get("timed_out")), num(a["inception"]["calls"]), num(a["inception"]["cache_hit_pct"], " %"),
                  num(a["inception"]["minutes"]), "; ".join(a["inception"]["verdicts"])] for i, a in enumerate(inc, 1)])]
+        under = [a for a in arms if a["undertow"]]
+        if under:
+            lines += ["### Nine at once", "", table(["model · arm", "agents", "slots", "busy at peak", "solved one by one", "solved at once", "leaked", "all solved", "s one by one", "s at once", "tok/s one by one", "tok/s at once", "cache hit at once"], [
+                [a["name"], str(a["undertow"]["together"]["dreamers"]), str(a["undertow"]["slots"]), num(a["undertow"]["together"]["slots_peak"]), str(a["undertow"]["alone"]["back"]), str(a["undertow"]["together"]["back"]),
+                 str(a["undertow"]["together"]["bled"]), "yes" if a["undertow"]["together"]["kick"] else "no", num(a["undertow"]["alone"]["wall_s"], digits=0),
+                 num(a["undertow"]["together"]["wall_s"], digits=0), num(a["undertow"]["alone"]["tok_s"]), num(a["undertow"]["together"]["tok_s"]),
+                 num(a["undertow"]["together"]["cache_hit_pct"], " %")] for a in under])]
         verdicts = []
         for label, get, high in (
                 ("fastest prefill at 16k", lambda a: a["speed"] and a["speed"]["prefill"][2]["tok_s"], True),
@@ -526,8 +612,13 @@ def self_test(args) -> int:
             save(arm / "boot.json", {"ready_s": 10.0 + i, "vram_mib": 100 + i, "host_rss_gib": 1.0})
             save(arm / "inception.json", {"dreams": 1, "escaped": i, "mean_depth": 2.0 + i, "mean_fragments": 2.0, "mean_named": 2.0, "mean_layer": 3.0, "lured": 0, "projections_believed": 0,
                                           "timed_out": 0, "calls": 5, "generated": 10, "cache_hit_pct": 90.0, "minutes": 1.0, "verdicts": ["x"]})
+            side = {"dreamers": 9, "slots_peak": 8, "back": 7 + i, "kick": bool(i), "bled": 0, "wall_s": 100.0, "tok_s": 20.0, "cache_hit_pct": 80.0}
+            save(arm / "undertow.json", {"slots": 9, "alone": side, "together": side})
             (arm / "cache.failed").write_text("RuntimeError: boom")
+            save(arm / "load.json", {"slots": 8, "levels": [{"total_tok_s": 10.0 * i, "each_tok_s": 9.0} for i in range(len(LOAD_RUNS))]})
         text = report(out)
+        check("report carries the load table", "| 8 | 0.0 / 9.0 | 10.0 / 9.0 | 20.0 / 9.0 |" in text, text)
+        check("report carries the undertow", "Nine at once" in text and "| 9 | 9 | 8 | 7 | 7 | 0 | no |" in text, text)
         check("report ranks the dream and names the failures", f"| 1 | {models[1]['title']}" in text and "boom" in text and "deepest in the dream: " + models[1]["title"] in text, text)
     print("self-test:", "all green" if not bad else f"{bad} FAILED")
     return 1 if bad else 0
@@ -553,6 +644,8 @@ def main() -> int:
     r.add_argument("--quality-n", type=int, help="override every family's HumanEval problem count")
     r.add_argument("--seeds", type=lambda s: tuple(int(x) for x in s.split(",")), default=SEEDS)
     r.add_argument("--dream-timeout", type=float, default=900)
+    r.add_argument("--dreamers", type=int, default=9, help="agents below the shore (the server is started with as many --slots)")
+    r.add_argument("--undertow-seed", type=int, default=1)
     args = ap.parse_args()
     if args.cmd == "list":
         return cmd_list(args)

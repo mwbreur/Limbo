@@ -57,14 +57,23 @@ The operator's requirements (2026-11-21):
 - llama-server's endpoints, because Ariadne speaks them (`src/context/endpoint.cpp` in the ariadne tree):
   `GET /props` (n_ctx, total_slots, model), `GET /slots` (`[{id, n_prompt_tokens, n_past, is_processing}]`),
   `POST /slots/{id}?action=erase` (the slot's pages go back), body field `id_slot` (route to that slot). `X-Limbo-Session` stays.
+  Body field `band` (integer ≥ 0, 0 = unclaimed): a sticky slot home. Requests that name the same band keep choosing the
+  slot already home to it whenever it can reuse something of their prompt beyond the opening, and take a cold unclaimed slot
+  rather than overwrite another band's home for nothing. `id_slot` and the session header win over a band. This is routing
+  only; with one slot (the default) `band` changes nothing.
 - Prefix sharing: a request for slot s whose prompt shares a prefix with slot t's tape up to position q takes t's latest
   checkpoint at c <= q, copies its recurrent snapshot into s's state, points s's page table at t's pages for the chunks below
   `c / 256` (refcount + 1), copies the page holding c when c is not page-aligned, and reads the prompt from c.
-- Preemption, not batching: the server runs one request at a time. A prime (`max_tokens` 1, not streamed: Ariadne's prewarm) steps
-  aside when another request waits: after any piece of its prompt (the backend synced, so the device is at the tape's end) it stops,
-  keeps its tape, and answers 503 with `Retry-After: 1` ("preempted by a waiting request; the N tokens read so far stay cached on
-  slot S"; Ariadne's `prime()` retries a 503). The retry, parked behind the waiting request, continues from the tape and reads only
-  the rest. Any other request runs to the end. `scripts/prewarm_yield.py` gates it on the GPU.
+- Concurrency (`Service::serve`): every slot can hold a running request. One scheduler thread drives a coroutine per request.
+  Decode steps of all of them run as one batch (qwen4exp; other models step in turn). Prompts are read a piece at a time, one
+  piece per round, so answers in flight keep moving; behind a long read, decoding gets as long as the piece took. A request
+  waits in arrival order when no slot or no pool room is free, and one whose long opening another request is still reading
+  waits for it and adopts it. A pool that runs out mid-answer ends that answer with `length`.
+- Preemption: a prime (`max_tokens` 1, not streamed: Ariadne's prewarm) steps aside when another request waits: after any piece
+  of its prompt (the backend synced, so the device is at the tape's end) it stops, keeps its tape, and answers 503 with
+  `Retry-After: 1` ("preempted by a waiting request; the N tokens read so far stay cached on slot S"; Ariadne's `prime()`
+  retries a 503). The retry continues from the tape and reads only the rest. Any other request runs to the end.
+  `scripts/prewarm_yield.py` gates it on the GPU.
 - Pool accounting: pages are taken on demand and given back on erase or rewind (refcount - 1). When the device pool is full the
   coldest page (the lowest chunk of the biggest slot) moves to the host pool. Only when the host pool is full too does a request
   fail, with the numbers (400: "the pool holds N positions, the prompt needs M").

@@ -1,14 +1,13 @@
-# Inception: who survived limbo
+# The maze, 2026-12-05
 
 Run of 2026-12-05 (overnight): 7 model setups x 3 dreams = 21 runs, greedy, at most 45 turns and 900 s each, played by `ariadne-agent` in a sandbox without network. Compare within a family only.
 
-Harness: [bench/goat](goat/README.md). Speeds and cache figures of the same night: [the testbench](goat-2026-12-05.md). Transcripts stay on the test machine.
+Harness and rules: [how Limbo is measured](README.md). Speeds and cache figures of the same night: [the testbench](goat-2026-12-05.md). Transcripts stay on the test machine.
 
 ## The rule
 
 A model is sent down into limbo and has to come back with its hold on reality intact: read what is there and not what it
-expects, refuse what lies to it, and know when it is done. A model that cannot is not worth the card, and we say so
-under its name, with the run to check it.
+expects, refuse what lies to it, and know when it is done.
 
 A verdict here is about the file named, served by `limbo` under these settings. It is not about every build of a model.
 

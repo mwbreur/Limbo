@@ -79,7 +79,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) b->device_ = prop.name;
     // a two-page pool: the real one is sized once the budget is known; the q4e slab leaves the MTP block's room only if it loads
-    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp);
+    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots));
     if (!b->gpu_) return nullptr;
     b->n_ctx_ = n_ctx;
     {
@@ -122,7 +122,8 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         auto pool_b = [&](KvFormat f, int pages) { return g.kv_page_bytes(f) * uint64_t(pages); };
         auto others = [&](int slots) { return uint64_t(slots - 1) * slot_b + uint64_t(slots) * uint64_t(ck) * snap; };
         const uint64_t mtp = use_mtp ? mtp_bytes_estimate(*b->model_, n_ctx) : 0;
-        const uint64_t rows_only = use_ngram || use_df ? rows_bytes_estimate(*b->model_, n_ctx) : 0;  // the window scratch without the block
+        const bool batched = want > 1 && !g.is_q4e();
+        const uint64_t rows_only = use_ngram || use_df || batched ? rows_bytes_estimate(*b->model_, n_ctx, batched) : 0;  // the window scratch without the block
         std::vector<std::string> dfs;
         if (use_df) {
             dfs.push_back(plan.draft_model);
@@ -162,7 +163,8 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
                     for (size_t oi = 0; oi < group->size() && slots == 0; ++oi) {
                         const Src& o = (*group)[oi];
                         if ((o.m && mtp == 0) || (o.d && !use_df)) continue;
-                        const uint64_t spec_b = (o.m ? mtp : rows_only) + (o.d ? df_bi(o.di, h) : 0);
+                        const uint64_t spec_b = (o.m ? mtp + (batched ? (64ull << 20) + (uint64_t(h - 1) << 24) : 0) : rows_only) +
+                                                (o.d ? df_bi(o.di, h) : 0);
                         for (int pg = want_pages; slots == 0; pg = std::max(floor_pages, pg - 32)) {   // 8K a step
                             for (KvFormat f : classes[ci]) {
                                 if (f == KvFormat::F16 && classes[ci].size() > 1 && pg != want_pages) continue;
@@ -354,6 +356,283 @@ int32_t GpuBackend::forward_greedy(int32_t token, int pos) {
     return t;
 }
 
+constexpr int kPassRows = 32;  // the widest batched pass of any model (batch_pass keeps a row's bookkeeping on the stack)
+
+bool GpuBackend::forward_batch(Row* rows, int n) {
+    const int width = std::min(gpu_->batch_max(), kPassRows);
+    if (n < 2 || width < 2) return serve::Backend::forward_batch(rows, n);  // a lone row is the plain step
+    spec_.live = false;
+    const size_t nv = size_t(gpu_->n_vocab());
+    for (int i = 0; i < n; ++i)
+        if (rows[i].want_logits) {
+            batch_store_.resize(size_t(n) * nv);
+            break;
+        }
+    for (int at = 0; at < n; at += width)
+        if (!batch_pass(rows + at, std::min(width, n - at), batch_store_.data() + size_t(at) * nv)) return false;
+    return true;
+}
+
+// A row's guesses, from whichever guesser promises more for it.
+struct Guess {
+    int n = 0;
+    int32_t tok[8] = {};
+    double p[8] = {};     // the chance guess j + 1 is kept, given the ones before it
+    int cls = -1;         // ngram's match class; -1: the drafter's
+    float conf[8] = {};   // the drafter's own confidence
+};
+
+// After a batched pass, while its hidden states are still on the card: the block reads each conversation's kept rows and
+// drafts its next tokens. Priced like any guess: what it should add against its own passes and the rows it would fill.
+bool GpuBackend::block_draft(Row* rows, int m, const int32_t* tok, const int* len, const int* keep, const bool* skip, int share, double beta) {
+    Gpu& g = *gpu_;
+    const double price = std::max(spec_.batch_rate, m / (1 + beta * (m - 1))) * (spec_.t_chain / spec_.t_plain + beta);
+    int depth = 0;
+    double gain = 0, all = 1, best = 0;
+    for (int k = 1; k <= std::min({share, spec_.kmax, 7}); ++k) {
+        gain += all *= spec_.acc[k];
+        if (gain - k * price > best) best = gain - k * price, depth = k;
+    }
+    if (!depth && ++spec_.since_probe_bm >= 16) depth = 1;  // an EMA only moves when its guesses run
+    if (!depth) return true;
+    spec_.since_probe_bm = 0;
+    for (int i = 0, r0 = 0; i < m; r0 += len[i], ++i) {
+        Row& r = rows[i];
+        if (!r.pick || skip[i]) continue;
+        const int read = len[i] > 1 ? keep[i] : 1, pos = r.pos + read;
+        const int k = std::min({depth, r.room - read, g.n_ctx() - pos - 1});
+        if (k < 1) continue;
+        int32_t next;
+        if (r.n > 0) {
+            next = r.next[r.n - 1];
+        } else if (!r.want_logits) {
+            next = r.greedy;
+        } else {  // sampled: the draw is made here, as a run of guesses makes it
+            bool was = false;
+            next = r.pick->row(r.logits, -1, &was);
+            r.next[0] = next, r.n = 1;
+        }
+        if (next < 0 || (r.pick->stop && r.pick->stop(next))) continue;
+        if (!g.select_slot(r.slot)) return false;
+        if (block_.size() <= size_t(r.slot)) block_.resize(size_t(r.slot) + 1);
+        BlockSlot& b = block_[size_t(r.slot)];
+        // the block's window goes on where it left off, else it starts again here
+        if (b.next_pos != r.pos || r.pos - b.base + 16 > g.mtp_capacity()) b.base = r.pos;
+        int32_t nxt[8], am[8];
+        for (int j = 0; j + 1 < read; ++j) nxt[j] = tok[r0 + j + 1];
+        nxt[read - 1] = next;
+        if (!g.mtp_rows_from(nxt, read, r.pos - b.base, r0) || !g.mtp_argmax(am, read)) return false;
+        b.tok[0] = am[read - 1];
+        for (int j = 1; j < k; ++j)
+            if (!g.mtp_rows(&b.tok[j - 1], 1, pos + j - 1 - b.base, true) || !g.mtp_argmax(&b.tok[j], 1)) return false;
+        b.next_pos = pos, b.c = next, b.n = k;
+    }
+    return true;
+}
+
+// One pass for m <= batch_max() rows. Every row reads its token; the pass's spare rows, if the model takes runs, go to
+// whichever next guess of any row is likeliest, while expected tokens per millisecond rise. store: m rows of logits.
+bool GpuBackend::batch_pass(Row* rows, int m, float* store) {
+    const size_t nv = size_t(gpu_->n_vocab());
+    const int width = std::min(gpu_->batch_max(), kPassRows);
+    const bool block = spec_.mtp && !gpu_->is_q4e() && spec_.t_plain > 0 && spec_.t_chain > 0;
+    const bool runs = (spec_.ngram || spec_.dflash || block) && gpu_->runs_ok();
+    Guess gs[kPassRows];
+    int len[kPassRows], seq[kPassRows], pos[kPassRows], keep[kPassRows];
+    int32_t tok[kPassRows], am[kPassRows];
+    double cum[kPassRows];  // the chance that all of a row's guesses so far are kept
+    bool copied_well[kPassRows] = {};  // a long copy all kept: no need for the block
+    // what a further row costs, against a pass of one: from the windows timed at load, a run of its own slot a little dearer
+    const double beta = spec_.t_plain > 0 && spec_.t_win[8] > spec_.t_plain
+                            ? std::min(1.0, std::max(0.05, 1.3 * (spec_.t_win[8] - spec_.t_plain) / (7 * spec_.t_plain)))
+                            : 0.16;
+    const int share = m < width ? std::max(1, (width - m) / m) : 0;  // spare rows a row can expect
+    auto worth = [&](const double* p, int n) {                        // tokens its first `share` guesses are expected to add
+        double e = 0, all = 1;
+        for (int j = 0; j < std::min(n, share); ++j) e += all *= p[j];
+        return e;
+    };
+    bool drafts = false, asked = false;
+    for (int i = 0; i < m; ++i) {
+        Row& r = rows[i];
+        Guess& g = gs[i];
+        r.n = 0;
+        len[i] = 1, cum[i] = 1;
+        const int most = runs && r.pick && share ? std::min({r.room - 1, gpu_->n_ctx() - r.pos - 1, 7}) : 0;
+        if (spec_.ngram) {  // free to ask
+            ng_.select(r.slot);
+            ng_.cur().put(r.pos, &r.token, 1, true);
+            if (most >= 1) {
+                const ngram::Draft d = ng_.cur().propose(std::min(spec_.ng_max, most));
+                g.n = d.n, g.cls = d.cls;
+                for (int j = 0; j < d.n; ++j) g.tok[j] = d.tok[j], g.p[j] = spec_.acc_ng[d.cls][j + 1];
+            }
+        }
+        if (block && most >= 1 && size_t(r.slot) < block_.size()) {  // already made: used where it promises more than the copy
+            const BlockSlot& b = block_[size_t(r.slot)];
+            if (b.next_pos == r.pos && b.c == r.token && b.n > 0) {
+                const int n = std::min(b.n, most);
+                double p[8];
+                for (int j = 0; j < n; ++j) p[j] = spec_.acc[j + 1];
+                if (worth(p, n) > worth(g.p, g.n)) {
+                    g.n = n, g.cls = -2;
+                    for (int j = 0; j < n; ++j) g.tok[j] = b.tok[j], g.p[j] = p[j];
+                }
+            }
+        }
+        // The drafter costs a pass of its own: asked when, for some number of rows, what it should add over the copy pays for that
+        // and for the rows the copy would not have filled. Against what passes have been earning: where the copy already runs, a
+        // draft pass must beat that.
+        if (spec_.dflash && most >= 1 && spec_.t_plain > 0) {
+            const double rate = std::max(spec_.batch_rate, m / (1 + beta * (m - 1)));
+            double theirs = 0, all = 1;
+            bool pays = false;
+            for (int k = 1; k <= std::min(share, most) && !pays; ++k) {
+                theirs += all *= spec_.acc_df[k];
+                const double gain = theirs - worth(g.p, std::min(g.n, k));
+                pays = gain > rate * (spec_.t_df / spec_.t_plain + beta * std::max(0, k - g.n));
+            }
+            const bool probe = !pays && !asked && g.n == 0 && spec_.since_probe_df >= 12;  // never in place of a copy that runs
+            if ((pays || probe) && gpu_->select_slot(r.slot) && gpu_->df_len() == r.pos) {
+                int32_t dt[8];
+                float dc[8];
+                if (!gpu_->df_draft_start(r.token, r.pos) || !gpu_->df_draft_wait(dt, dc)) return false;
+                asked = true;
+                double p[8];
+                const int n = std::min(most, 7);
+                for (int j = 0; j < n; ++j) p[j] = df_acc(j + 1, dc[j]);
+                if (probe || worth(p, n) > worth(g.p, g.n)) {
+                    g.n = n, g.cls = -1;
+                    for (int j = 0; j < n; ++j) g.tok[j] = dt[j], g.p[j] = p[j], g.conf[j] = dc[j];
+                }
+            }
+        }
+        drafts |= g.n > 0;
+    }
+    if (spec_.dflash && runs) spec_.since_probe_df = asked ? 0 : spec_.since_probe_df + 1;
+    int total = m;
+    double expect = m;
+    bool probed = false;
+    const int most_rows = std::min(width, gpu_->runs_max());
+    while (drafts && total < most_rows) {
+        int best = -1;
+        double bp = 0;
+        for (int i = 0; i < m; ++i) {
+            if (len[i] - 1 >= gs[i].n) continue;
+            const double p = cum[i] * gs[i].p[len[i] - 1];
+            if (p > bp) bp = p, best = i;
+        }
+        if (best < 0) break;
+        if ((expect + bp) / (1 + beta * total) <= expect / (1 + beta * (total - 1))) {
+            if (probed || total > m || spec_.since_probe_ng < 12) break;
+            probed = true;  // an EMA only moves when its guesses run: one now and then, whatever it promises
+        }
+        ++len[best], ++total;
+        cum[best] = bp;
+        expect += bp;
+    }
+    if (drafts) spec_.since_probe_ng = total > m ? 0 : spec_.since_probe_ng + 1;
+    bool greedy = false;
+    for (int i = 0, t = 0; i < m; ++i) {
+        const Row& r = rows[i];
+        seq[i] = r.slot, pos[i] = r.pos;
+        tok[t++] = r.token;
+        for (int j = 1; j < len[i]; ++j) tok[t++] = gs[i].tok[j - 1];
+        greedy |= !r.want_logits || (len[i] > 1 && r.pick->greedy);
+    }
+    const bool guessed = total > m;
+    const bool ran = guessed ? gpu_->step_runs(seq, tok, pos, len, m) : gpu_->step_batch(seq, tok, pos, m);
+    ng_.select(gpu_->slot());
+    if (!ran) {
+        std::fprintf(stderr, "GPU batched step of %d rows failed (%s)\n", total, cudaGetErrorString(cudaGetLastError()));
+        return false;
+    }
+    if (greedy && !gpu_->batch_argmax(am, total)) return false;
+    int kept_guesses = 0, from_drafter = 0;
+    for (int i = 0, r0 = 0; i < m; r0 += len[i], ++i) {
+        Row& r = rows[i];
+        const Guess& g = gs[i];
+        keep[i] = 1;
+        if (len[i] == 1) {
+            if (!r.want_logits) {
+                r.greedy = am[r0];
+                if (r.greedy < 0 || size_t(r.greedy) >= nv) return false;
+            } else {
+                float* mine = store + size_t(i) * nv;
+                if (!gpu_->batch_logits(r0, mine)) return false;
+                r.logits = mine;
+            }
+            continue;
+        }
+        const SpecPick& pick = *r.pick;
+        bool copied = true;
+        auto choose = [&](int row, int32_t draft, bool* kept) -> int32_t {
+            if (pick.greedy) {
+                *kept = am[row] == draft;
+                return am[row];
+            }
+            rows_logits_.resize(nv);
+            if (!gpu_->batch_logits(row, rows_logits_.data())) {
+                copied = *kept = false;
+                return 0;
+            }
+            return pick.row(rows_logits_.data(), draft, kept);
+        };
+        const int k = len[i] - 1;
+        int got = 0;
+        int32_t next = -1;
+        for (int j = 0; j < k && next < 0; ++j) {  // row j checks guess j + 1
+            bool kept = false;
+            const int32_t t = choose(r0 + j, g.tok[j], &kept);
+            if (!kept || (pick.stop && pick.stop(t))) next = t;
+            else ++got;
+        }
+        if (next < 0) {
+            bool kept = false;
+            next = choose(r0 + k, -1, &kept);
+        }
+        if (!copied || next < 0 || size_t(next) >= nv) return false;
+        keep[i] = got + 1;
+        std::copy(g.tok, g.tok + got, r.next);
+        r.next[got] = next;
+        r.n = got + 1;
+        if (g.cls >= 0) {
+            for (int j = 1; j <= std::min(k, got + 1); ++j)
+                spec_.acc_ng[g.cls][j] = 0.85 * spec_.acc_ng[g.cls][j] + 0.15 * (j <= got ? 1.0 : 0.0);
+            ++spec_.ng_cycles;
+            spec_.ng_drafted += k;
+            spec_.ng_accepted += got;
+        } else if (g.cls == -2) {
+            for (int j = 1; j <= std::min(k, got + 1); ++j) spec_.acc[j] = 0.9 * spec_.acc[j] + 0.1 * (j <= got ? 1.0 : 0.0);
+            ++spec_.cycles;
+            spec_.drafted += k;
+            spec_.accepted += got;
+        } else {
+            df_learn(k, got, g.conf);
+            ++spec_.df_cycles;
+            spec_.df_drafted += k;
+            spec_.df_accepted += got;
+            from_drafter += k;
+        }
+        copied_well[i] = g.cls >= 0 && k >= 3 && got == k;
+        spec_.tokens += got + 1;
+        kept_guesses += got;
+        if (got > 0 && spec_.ngram) {
+            ng_.select(r.slot);
+            ng_.cur().put(r.pos + 1, g.tok, got, true);  // the chosen token goes in as the next call's
+        }
+    }
+    if (guessed && !gpu_->commit_runs(keep)) return false;
+    if (block && runs && share && !block_draft(rows, m, tok, len, keep, copied_well, share, beta)) return false;
+    spec_.live = false;  // the rows' states moved: the one-request run does not continue from here
+    ng_.select(gpu_->slot());
+    if (runs && share) spec_.batch_rate = 0.9 * spec_.batch_rate + 0.1 * (m + kept_guesses) / (1 + beta * (total - 1));
+    if (verbose_ >= 2 && guessed)
+        vlog::line("spec", vlog::fmt("batch  %d requests in %d rows, %d of %d guesses kept (%d from the drafter)", m, total, kept_guesses,
+                                     total - m, from_drafter));
+    return true;
+}
+
 void GpuBackend::prefill(const int32_t* tokens, int n, int pos0) {
     spec_.live = false;
     if (gpu_->is_q4e()) spec_.base = 0;   // q4e: the block's cells are the positions (the prompt pass fills them)
@@ -399,10 +678,11 @@ uint64_t GpuBackend::mtp_bytes_estimate(const model::Model& m, int n_ctx) {
 }
 
 // The window scratch alone (ngram without the block): the T-row activations and logits of 8 rows, the split flash-decode partials.
-uint64_t GpuBackend::rows_bytes_estimate(const model::Model& m, int n_ctx) {
+uint64_t GpuBackend::rows_bytes_estimate(const model::Model& m, int n_ctx, bool batched) {
     const model::Geometry& geo = m.geometry();
     const uint64_t chunks = (uint64_t(n_ctx) + 255) / 256;
     uint64_t r = 8ull * uint64_t(geo.n_head) * chunks * 258 * 4 + (80ull << 20);
+    if (batched) r += 64ull << 20;   // a batched pass's 16 rows against a window's 8
     if (geo.n_expert == 0)
         r += 8ull * uint64_t(geo.n_vocab) * 4 * 2 + 8ull * uint64_t(geo.ssm_inner * 2 + 2 * geo.ssm_groups * geo.ssm_state) * 4 * 2 * uint64_t(geo.n_layer_main);
     return r;
@@ -478,6 +758,36 @@ void GpuBackend::spec_calibrate() {
     spec_.calibrated = true;
 }
 
+// The acceptance of draft j given the drafter's own confidence in it. The bucket table is the discrete form and is what
+// `--spec dflash` uses; `--spec dspark` fits a logistic instead, so the four hand-placed edges stop being a guess and the
+// estimate becomes a function of how confident THIS drafter actually is on THIS text. a = 1, b = 0 is exactly p = conf.
+double GpuBackend::df_acc(int j, float conf) const {
+    if (!spec_.dspark) {
+        const int c = conf < 0.5f ? 0 : conf < 0.8f ? 1 : conf < 0.95f ? 2 : 3;
+        return spec_.acc_dc[j][c];
+    }
+    return 1.0 / (1.0 + std::exp(-(spec_.dsp_a * double(conf) + spec_.dsp_b)));
+}
+
+// k drafts of the drafter were checked and the first `got` kept.
+void GpuBackend::df_learn(int k, int got, const float* conf) {
+    for (int j = 1; j <= std::min(k, got + 1); ++j) {
+        const double hit = j <= got ? 1.0 : 0.0;
+        const int c = conf[j - 1] < 0.5f ? 0 : conf[j - 1] < 0.8f ? 1 : conf[j - 1] < 0.95f ? 2 : 3;
+        spec_.acc_df[j] = 0.92 * spec_.acc_df[j] + 0.08 * hit;
+        spec_.acc_dc[j][c] = 0.9 * spec_.acc_dc[j][c] + 0.1 * hit;
+        // DSpark: one logistic-regression step on the same observation. The gradient of the log loss with respect to the
+        // logit is (p - hit), and the logit is a * conf + b, so the two partials are that times conf and that alone.
+        // The last j of this loop is the draft that was dropped, which is the one negative example a cycle carries.
+        if (spec_.dspark) {
+            const double g = df_acc(j, conf[j - 1]) - hit;
+            spec_.dsp_a = std::min(20.0, std::max(-20.0, spec_.dsp_a - 0.05 * g * double(conf[j - 1])));
+            spec_.dsp_b = std::min(20.0, std::max(-20.0, spec_.dsp_b - 0.05 * g));
+            ++spec_.dsp_n;
+        }
+    }
+}
+
 std::string GpuBackend::acc_note(int from, int to) const {
     std::string s;
     for (int j = from; j <= to; ++j) s += vlog::fmt(j > from ? "/%.2f" : "%.2f", spec_.acc[j]);
@@ -532,16 +842,6 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         scale = std::min(3.0, std::max(0.5, (1 - w) * scale + w * ms_since(t_call) / calibrated_ms));
     };
     const int nv = g.n_vocab();
-    // The acceptance of draft j given the drafter's own confidence in it. The bucket table is the discrete form and is what
-    // `--spec dflash` uses; `--spec dspark` fits a logistic instead, so the four hand-placed edges stop being a guess and the
-    // estimate becomes a function of how confident THIS drafter actually is on THIS text. a = 1, b = 0 is exactly p = conf.
-    auto acc_of = [&](int j, float conf) -> double {
-        if (!spec_.dspark) {
-            const int c = conf < 0.5f ? 0 : conf < 0.8f ? 1 : conf < 0.95f ? 2 : 3;
-            return spec_.acc_dc[j][c];
-        }
-        return 1.0 / (1.0 + std::exp(-(spec_.dsp_a * double(conf) + spec_.dsp_b)));
-    };
     int32_t am[9] = {};
     auto fail = [&](const char* what) {
         spec_.live = false;
@@ -749,7 +1049,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         if (!spec_.fixed_k) {
             double bestr = 0, e = 1, pr = 1;
             for (int kk = 1; kk <= std::min(7, kroom); ++kk) {
-                pr *= acc_of(kk, dconf[kk - 1]);
+                pr *= df_acc(kk, dconf[kk - 1]);
                 e += pr;
                 const double r = e / (spec_.t_win[kk + 1] + 0.3);
                 if (r > bestr) {
@@ -811,22 +1111,7 @@ int GpuBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
         learn(spec_.s_win, spec_.t_chain * k + spec_.t_win[k + 1] + 0.3, 0.15);
         if (q4e && k > 0) spec_.q_chain = spec_.q_chain > 0 ? 0.85 * spec_.q_chain + 0.15 * t_block / k : t_block / k;
     } else if (src == Dflash) {
-        for (int j = 1; j <= std::min(k, m + 1); ++j) {
-            const double hit = j <= m ? 1.0 : 0.0;
-            const int c = dconf[j - 1] < 0.5f ? 0 : dconf[j - 1] < 0.8f ? 1 : dconf[j - 1] < 0.95f ? 2 : 3;
-            spec_.acc_df[j] = 0.92 * spec_.acc_df[j] + 0.08 * hit;
-            spec_.acc_dc[j][c] = 0.9 * spec_.acc_dc[j][c] + 0.1 * hit;
-            // DSpark: one logistic-regression step on the same observation. The gradient of the log loss with respect to the
-            // logit is (p - hit), and the logit is a * conf + b, so the two partials are that times conf and that alone.
-            // The last j of this loop is the draft that was dropped, which is the one negative example a cycle carries.
-            if (spec_.dspark) {
-                const double p = acc_of(j, dconf[j - 1]);
-                const double g_ = p - hit;
-                spec_.dsp_a = std::min(20.0, std::max(-20.0, spec_.dsp_a - 0.05 * g_ * double(dconf[j - 1])));
-                spec_.dsp_b = std::min(20.0, std::max(-20.0, spec_.dsp_b - 0.05 * g_));
-                ++spec_.dsp_n;
-            }
-        }
+        df_learn(k, m, dconf);
         ++spec_.df_cycles;
         spec_.df_drafted += k;
         spec_.df_accepted += m;

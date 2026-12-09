@@ -79,6 +79,14 @@ bool Gpu::slot_share(int from, int n) {
     std::vector<kv::PageCopy> cp;
     if (!I.pool->share(I.st.cur, from, n, &cp)) return false;
     for (const kv::PageCopy& x : cp) I.page_copy(x.dst, x.src);
+    // the indexer's pooled keys of the shared positions (whole blocks; the one being filled travels with the checkpoint)
+    if (I.qsa.ready && I.q.idx_kpool > 0 && n / I.q.idx_kpool > 0) {
+        const size_t bytes = size_t(n / I.q.idx_kpool) * 128 * sizeof(__half);
+        const std::vector<__half*>& src = I.st.slots[size_t(from)].qpool;
+        for (size_t l = 0; l < I.qsa.pool.size() && l < src.size(); ++l)
+            if (I.qsa.pool[l] && src[l] && cudaMemcpyAsync(I.qsa.pool[l], src[l], bytes, cudaMemcpyDeviceToDevice, I.stream) != cudaSuccess)
+                return false;
+    }
     if (I.df && !I.df->share_slot(from, I.st.cur, n)) I.df->reset_slot(I.st.cur);  // the drafter's context follows the pages when it can
     return I.sync_pt();
 }

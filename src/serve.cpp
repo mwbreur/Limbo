@@ -8,6 +8,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <coroutine>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -15,11 +16,12 @@
 #include <strings.h>
 #include <ctime>
 #include <deque>
-#include <numeric>
+#include <optional>
 #include <random>
 
 #include "limbo/gguf.hpp"
 #include "limbo/vlog.hpp"
+#include "limbo/vocab.hpp"
 
 namespace limbo::serve {
 
@@ -101,6 +103,27 @@ const float* Backend::forward(int32_t token, int pos, bool want_logits) {
     return want_logits ? l : nullptr;
 }
 
+bool Backend::forward_batch(Row* rows, int n) {
+    const size_t nv = size_t(n_vocab());
+    for (int i = 0; i < n; ++i)
+        if (rows[i].want_logits) {
+            batch_store_.resize(size_t(n) * nv);
+            break;
+        }
+    for (int i = 0; i < n; ++i) {
+        Row& r = rows[i];
+        if (!select_slot(r.slot)) return false;
+        if (!r.want_logits) {
+            r.greedy = forward_greedy(r.token, r.pos);
+        } else {
+            const float* l = forward(r.token, r.pos);
+            std::copy(l, l + nv, batch_store_.data() + size_t(i) * nv);
+            r.logits = batch_store_.data() + size_t(i) * nv;
+        }
+    }
+    return true;
+}
+
 int32_t Backend::forward_greedy(int32_t token, int pos) { return Sampler::argmax(forward(token, pos), n_vocab()); }
 
 void Backend::prefill(const int32_t* tokens, int n, int pos0) {
@@ -119,17 +142,7 @@ int Backend::decode_spec(int32_t fed, int pos, int, const SpecPick& pick, int32_
 
 // ---- Sampler --------------------------------------------------------------------------------------
 
-int32_t Sampler::argmax(const float* lg, int n) {
-    int best = 0;
-    float lmax = -INFINITY;
-    for (int i = 0; i < n; ++i) {
-        if (lg[i] > lmax) {
-            lmax = lg[i];
-            best = i;
-        }
-    }
-    return best;
-}
+int32_t Sampler::argmax(const float* lg, int n) { return vocab::argmax(lg, n); }
 
 Sampler::Sampler(const SamplerParams& p, uint64_t fallback_seed) : p_(p) {
     uint64_t x = p.has_seed ? p.seed : fallback_seed;
@@ -159,15 +172,8 @@ int32_t Sampler::sample(const float* lg, int n) {
 
     const bool truncate = p_.top_k > 0 || p_.top_p < 1.0 || p_.min_p > 0.0;
     if (!truncate) {  // an exact draw from the full softmax
-        double z = 0;
-        for (int i = 0; i < n; ++i) z += weight(i);
-        const double u = uniform() * z;
-        double acc = 0;
-        for (int i = 0; i < n; ++i) {
-            acc += weight(i);
-            if (acc > u) return i;
-        }
-        return best;
+        const double z = vocab::mass(lg, n, lmax, float(inv_t), &part_);
+        return draw(lg, n, lmax, uniform() * z, -1, 0, best);
     }
 
     double acc = 0;
@@ -181,27 +187,52 @@ int32_t Sampler::sample(const float* lg, int n) {
     return idx_[kept - 1];
 }
 
+int32_t Sampler::draw(const float* lg, int n, float lmax, double u, int skip, double wskip, int32_t fallback) {
+    const double inv_t = 1.0 / p_.temperature;
+    double c = 0;
+    size_t b = 0;
+    for (; b < part_.size(); ++b) {
+        const double w = part_[b] - (skip >= 0 && size_t(skip / vocab::kBlock) == b ? wskip : 0);
+        if (c + w > u) break;
+        c += w;
+    }
+    for (int i = int(b) * vocab::kBlock; i < n; ++i) {
+        if (i == skip) continue;
+        c += std::exp((double(lg[i]) - double(lmax)) * inv_t);
+        if (c > u) return i;
+    }
+    return fallback;
+}
+
 size_t Sampler::kept_set(const float* lg, int n, float lmax, double* total) {
     const double inv_t = 1.0 / p_.temperature;
     auto weight = [&](int i) { return std::exp((double(lg[i]) - double(lmax)) * inv_t); };
-    idx_.resize(size_t(n));
-    std::iota(idx_.begin(), idx_.end(), 0);
     auto better = [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
-    const size_t universe = p_.top_k > 0 ? std::min<size_t>(size_t(p_.top_k), size_t(n)) : size_t(n);
+    size_t universe = p_.top_k > 0 ? std::min<size_t>(size_t(p_.top_k), size_t(n)) : size_t(n);
     size_t sorted = p_.top_k > 0 ? universe : std::min<size_t>(256, size_t(n));
+    // the best `sorted` ids: those within `gap` of the top, the gap widened until there are enough
+    for (float gap = 8.f * float(p_.temperature);; gap *= 4) {
+        const float floor = gap < 1e6f ? lmax - gap : -INFINITY;
+        vocab::at_least(lg, n, floor, &idx_);
+        if (idx_.size() >= sorted || floor == -INFINITY) break;
+    }
+    sorted = std::min(sorted, idx_.size());
     std::partial_sort(idx_.begin(), idx_.begin() + long(sorted), idx_.end(), better);
     double z = 0;
     if (p_.top_k > 0) {
+        universe = sorted;
         for (size_t r = 0; r < universe; ++r) z += weight(idx_[r]);
     } else {
-        for (int i = 0; i < n; ++i) z += weight(i);
+        z = vocab::mass(lg, n, lmax, float(inv_t), &part_);
     }
     size_t kept = 0;
     double acc = 0;
     for (size_t r = 0; r < universe; ++r) {
-        if (r == sorted) {  // the cut was not reached inside the sorted prefix: sort the rest too
-            std::sort(idx_.begin() + long(sorted), idx_.end(), better);
-            sorted = universe;
+        if (r == sorted) {  // the cut was not reached inside the sorted prefix: sort the whole vocabulary
+            vocab::at_least(lg, n, -INFINITY, &idx_);
+            std::sort(idx_.begin(), idx_.end(), better);
+            sorted = universe = idx_.size();
+            if (r >= universe) break;
         }
         const double w = weight(idx_[r]);
         if (r > 0 && p_.min_p > 0 && w < p_.min_p) break;  // w is relative to the top token's weight (1)
@@ -228,7 +259,7 @@ int32_t Sampler::sample_draft(const float* lg, int n, int32_t draft, bool* kept)
     double z = 0, wd = 0;
     size_t nk = 0;
     if (!truncate) {
-        for (int i = 0; i < n; ++i) z += weight(i);
+        z = vocab::mass(lg, n, lmax, float(inv_t), &part_);
         wd = weight(draft);
     } else {
         nk = kept_set(lg, n, lmax, &z);
@@ -241,15 +272,8 @@ int32_t Sampler::sample_draft(const float* lg, int n, int32_t draft, bool* kept)
     }
     // the same distribution without the draft
     const double u = uniform() * (z - wd);
+    if (!truncate) return draw(lg, n, lmax, u, draft, wd, best != draft ? best : (draft == 0 ? 1 : 0));
     double c = 0;
-    if (!truncate) {
-        for (int i = 0; i < n; ++i) {
-            if (i == draft) continue;
-            c += weight(i);
-            if (c > u) return i;
-        }
-        return best != draft ? best : (draft == 0 ? 1 : 0);
-    }
     int32_t last = -1;
     for (size_t r = 0; r < nk; ++r) {
         if (idx_[r] == draft) continue;
@@ -261,6 +285,100 @@ int32_t Sampler::sample_draft(const float* lg, int n, int32_t draft, bool* kept)
 }
 
 // ---- Service --------------------------------------------------------------------------------------
+
+// One chat request from its arrival to its answer, and the coroutine that runs it. Everything happens on the serving
+// thread: the coroutine hands the thread back before every piece of the prompt and at every decode step, and the
+// scheduler (Service::tick) resumes it with the step done.
+struct Task {
+    struct promise_type {
+        std::exception_ptr error;
+        Task get_return_object() { return Task(std::coroutine_handle<promise_type>::from_promise(*this)); }
+        std::suspend_always initial_suspend() const noexcept { return {}; }
+        std::suspend_always final_suspend() const noexcept { return {}; }
+        void return_void() const noexcept {}
+        void unhandled_exception() noexcept { error = std::current_exception(); }
+    };
+    std::coroutine_handle<promise_type> h;
+    Task() = default;
+    explicit Task(std::coroutine_handle<promise_type> c) : h(c) {}
+    Task(Task&& o) noexcept : h(std::exchange(o.h, {})) {}
+    Task& operator=(Task&& o) noexcept {
+        if (this != &o) {
+            if (h) h.destroy();
+            h = std::exchange(o.h, {});
+        }
+        return *this;
+    }
+    ~Task() {
+        if (h) h.destroy();
+    }
+    bool done() const { return !h || h.done(); }
+};
+
+struct Job {
+    http::Request rq;
+    http::Conn* conn = nullptr;
+    std::unique_ptr<http::Conn> own;  // serve(): the connection is the job's
+    ChatRequest cr;
+    Prompt pr;
+    long rid = 0;
+    double t_start = 0;
+    int max_new = 0;
+    size_t opening = 0;  // the first message boundary after position 0
+    // set by admit()
+    int slot = -1;
+    const char* how = "only";
+    size_t keep = 0, tape_before = 0;
+    int restored_from = -1, adopted_from = -1;
+    int reserved = 0;                  // positions the slot's pages are known to cover
+    uint64_t blocked_at = ~0ull;       // freed_ when the pool had no room (retried once something is given back)
+    bool wants_opening = false;        // queued only until a running request has read the opening they share
+    // the scheduler
+    enum class Wait : uint8_t { Turn, Cycle, Step } wait = Wait::Turn;  // a piece of the prompt, a speculation cycle, a decode step
+    bool decoding = false;
+    Backend::Row row{};
+    bool failed = false;
+    std::string error;
+    Task task;  // last: destroyed first, its frame refers to the rest
+};
+
+namespace {
+
+struct Suspend {  // co_await: the thread goes back to the scheduler
+    Job& j;
+    Job::Wait why;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<>) const noexcept { j.wait = why; }
+    void await_resume() const noexcept {}
+};
+
+struct StepOf {  // co_await: j.row is decoded, alone or in a batch
+    Job& j;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<>) const noexcept { j.wait = Job::Wait::Step; }
+    const Backend::Row& await_resume() const {
+        if (j.failed) throw std::runtime_error(j.error);
+        return j.row;
+    }
+};
+
+constexpr size_t kLongRead = 512;  // tokens still to read from here on: the read can hold up the decoders
+
+struct RidScope {  // the log lines in this scope belong to request v
+    long& r;
+    RidScope(long& rid, long v) : r(rid) {
+        r = v;
+        vlog::set_request(v);
+    }
+    ~RidScope() {
+        r = 0;
+        vlog::set_request(0);
+    }
+};
+
+}  // namespace
+
+Service::~Service() = default;
 
 Service::Service(Backend& backend, const tok::Tokenizer& tok, const chat::Renderer& tpl, Config cfg)
     : be_(backend), tok_(tok), tpl_(tpl), cfg_(std::move(cfg)) {
@@ -276,6 +394,7 @@ Service::Service(Backend& backend, const tok::Tokenizer& tok, const chat::Render
 
     // The tape: checkpoints need a backend that can snapshot, and a model that marks its messages.
     boundary_tok_ = v.id("<|im_start|>");
+    tok_.encode("system", system_toks_, tok::Options{});
 
     // Slots first (a second conversation kept whole is the point), then checkpoint slots; both leave the
     // reserve free for the desktop. The numbers go in the note so the decision can be read back.
@@ -292,12 +411,9 @@ Service::Service(Backend& backend, const tok::Tokenizer& tok, const chat::Render
         const uint64_t free_now = be_.vram_free();
         const uint64_t reserve = uint64_t(std::max(0, cfg_.vram_reserve_mib)) << 20;
         const uint64_t budget = free_now > reserve ? free_now - reserve : 0;
-        uint64_t need = uint64_t(kMinCk) * snap_b;  // slot 0's checkpoint slots
+        const int held = snap_b > 0 ? be_.snapshot_slots() : 0;  // taken by the backend at open: already off the free memory
         int fit = 1;
-        while (fit < want_slots && need + slot_b + uint64_t(kMinCk) * snap_b <= budget) {
-            need += slot_b + uint64_t(kMinCk) * snap_b;
-            ++fit;
-        }
+        while (fit < want_slots && uint64_t(fit) * slot_b + uint64_t(std::max(0, (fit + 1) * kMinCk - held)) * snap_b <= budget) ++fit;
         want_slots = fit;
     }
     int n_slots = 1;
@@ -468,6 +584,7 @@ int Service::route(const http::Request& rq, const std::vector<int32_t>& toks, si
     int best = -1;
     Reuse best_ru;
     for (int i = 0; i < n; ++i) {
+        if (slots_[size_t(i)].running) continue;
         const Reuse ru = plan_reuse(slots_[size_t(i)], toks);
         if (ru.keep <= opening) continue;
         const bool better = best < 0 || ru.keep > best_ru.keep || (ru.keep == best_ru.keep && ru.lcp > best_ru.lcp) ||
@@ -480,14 +597,50 @@ int Service::route(const http::Request& rq, const std::vector<int32_t>& toks, si
     *how = "prefix";
     if (best < 0) {
         *how = "lru";
-        best = 0;
-        for (int i = 1; i < n; ++i)
-            if (slots_[size_t(i)].used < slots_[size_t(best)].used) best = i;
+        for (int i = 0; i < n; ++i)
+            if (!slots_[size_t(i)].running && (best < 0 || slots_[size_t(i)].used < slots_[size_t(best)].used)) best = i;
+        if (best < 0) return 0;  // every slot is running: admit() does not ask then
     }
     if (!label.empty() && !numeric) {
         if (pins_.size() >= 64) pins_.erase(pins_.begin());
         pins_.emplace_back(label, best);
     }
+    return best;
+}
+
+// route() plus a sticky band home. A request that names a band (> 0) prefers the slot already home to it whenever that
+// slot reuses anything beyond the opening, even when another would reuse more; one that would overwrite another band's
+// home for nothing takes the coldest unclaimed or own slot instead. A pin (id_slot, session header) is never overruled.
+// The slot that runs is claimed; band 0 claims and prefers nothing.
+int Service::route_admit(const http::Request& rq, const std::vector<int32_t>& toks, size_t opening, int id_slot, const char** how, int band) {
+    const int hi = route(rq, toks, opening, id_slot, how);
+    if (band <= 0) return hi;
+    const std::string_view why = *how;
+    int best = hi;
+    if (why != "id_slot" && why != "pin") {
+        auto reuses = [&](int i) { return plan_reuse(slots_[size_t(i)], toks).keep > opening; };
+        auto foreign = [&](int i) { return slots_[size_t(i)].band != 0 && slots_[size_t(i)].band != band; };
+        for (int i = 0; i < int(slots_.size()); ++i)
+            if (slots_[size_t(i)].band == band && !slots_[size_t(i)].running && reuses(i)) {
+                best = i;
+                break;
+            }
+        if (foreign(best) && !reuses(best)) {
+            int cold = -1;
+            for (int i = 0; i < int(slots_.size()); ++i)
+                if (!foreign(i) && !slots_[size_t(i)].running && (cold < 0 || slots_[size_t(i)].used < slots_[size_t(cold)].used)) cold = i;
+            if (cold >= 0) best = cold;
+        }
+    }
+    if (best != hi) {
+        *how = "band";
+        if (const std::string* hv = cfg_.session_header.empty() ? nullptr : rq.header(cfg_.session_header)) {
+            const std::string label = hv->substr(0, 64);
+            for (auto& pin : pins_)  // route() has just bound the label to hi
+                if (pin.first == label) pin.second = best;
+        }
+    }
+    slots_[size_t(best)].band = band;
     return best;
 }
 
@@ -628,6 +781,17 @@ bool Service::adopt(int slot, const Lend& l) {
     return true;
 }
 
+static std::string error_json(const std::string& msg, const char* type) {
+    Value e = Value::object();
+    Value inner = Value::object();
+    inner.set("message", Value::string(msg));
+    inner.set("type", Value::string(type));
+    inner.set("param", Value::null());
+    inner.set("code", Value::null());
+    e.set("error", inner);
+    return jinja::json_compact(e);
+}
+
 // GET /props: what Ariadne's endpoint probe reads (n_ctx, total_slots, the template) in llama-server's shape.
 void Service::handle_props(http::Conn& conn) {
     int n_ctx = be_.n_ctx();
@@ -656,7 +820,7 @@ void Service::handle_slots(const http::Request&, http::Conn& conn) {
         o.set("n_ctx", Value::integer(be_.n_ctx()));
         o.set("n_prompt_tokens", Value::integer(int(slots_[size_t(i)].tape.size())));
         o.set("n_past", Value::integer(int(slots_[size_t(i)].tape.size())));
-        o.set("is_processing", Value::boolean(busy_ == i));
+        o.set("is_processing", Value::boolean(slots_[size_t(i)].running));
         o.set("pages", Value::integer(be_.slot_pages(i)));
         arr.push(o);
     }
@@ -666,13 +830,19 @@ void Service::handle_slots(const http::Request&, http::Conn& conn) {
 // POST /slots/{id}?action=erase: the slot's tape, checkpoints and pages go.
 void Service::erase_slot(int id, http::Conn& conn) {
     Slot& s = slots_[size_t(id)];
+    if (s.running) {  // 503 is retryable for the client
+        conn.respond(503, "application/json", error_json("slot " + std::to_string(id) + " is processing", "server_error"), {{"Retry-After", "1"}});
+        return;
+    }
     const size_t n = s.tape.size();
     const size_t nck = s.ck.size();
     select_slot_(id);
     const int pages = vl_ >= 1 ? be_.slot_pages(id) : 0;
     be_.reset();
     s.tape.clear();
+    s.band = 0;
     release_ckpts(s, -1);
+    ++freed_;
     vline("slot", vlog::fmt("erase  slot %d: %s tokens, %zu checkpoint%s, %d page%s freed  (%s)", id, vlog::thou(long(n)).c_str(), nck, nck == 1 ? "" : "s", pages,
                             pages == 1 ? "" : "s", pool_note().c_str()));
     Value v = Value::object();
@@ -690,17 +860,6 @@ std::string Service::new_id(const char* prefix) {
     return buf;
 }
 
-static std::string error_json(const std::string& msg, const char* type) {
-    Value e = Value::object();
-    Value inner = Value::object();
-    inner.set("message", Value::string(msg));
-    inner.set("type", Value::string(type));
-    inner.set("param", Value::null());
-    inner.set("code", Value::null());
-    e.set("error", inner);
-    return jinja::json_compact(e);
-}
-
 void Service::reply_error(http::Conn& conn, int status, const std::string& msg, const char* type) {
     conn.respond(status, "application/json", error_json(msg, type));
     ++stats_.rejected;
@@ -708,23 +867,24 @@ void Service::reply_error(http::Conn& conn, int status, const std::string& msg, 
     else if (cfg_.log) std::fprintf(stderr, "serve: %d %s\n", status, msg.c_str());
 }
 
-void Service::preempt(const http::Request& rq, http::Conn& conn, const Slot& s, int n_prompt, int cached, double t_start) {
-    const size_t read = s.tape.size();
+void Service::preempt(Job& j) {
+    const int n_prompt = int(j.pr.tokens.size()), cached = int(j.keep);
+    const size_t read = slots_[size_t(j.slot)].tape.size();
     cut_(int(read));  // the pages past the tape go back to the pool for the request that waits
     stats_.last_prompt_tokens = n_prompt;
     stats_.last_cached_tokens = cached;
     stats_.last_completion_tokens = 0;
     stats_.tape_tokens = int(read);
     ++stats_.preempted;
-    const std::string msg = "preempted by a waiting request; the " + std::to_string(read) + " tokens read so far stay cached on slot " + std::to_string(cur_);
+    const std::string msg = "preempted by a waiting request; the " + std::to_string(read) + " tokens read so far stay cached on slot " + std::to_string(j.slot);
     // 503 is in Ariadne's retryable set (retry.cpp retryable_status), so prime() sends the prompt again after Retry-After.
-    conn.respond(503, "application/json", error_json(msg, "server_error"), {{"Retry-After", "1"}});
+    j.conn->respond(503, "application/json", error_json(msg, "server_error"), {{"Retry-After", "1"}});
     if (vl_ >= 1)
-        vline("slot", vlog::fmt("preempt  slot %d read %s of %s tokens for a waiting request, kept; 503 Retry-After 1 s  (after %s)", cur_, vlog::thou(long(read)).c_str(),
-                                vlog::thou(n_prompt).c_str(), vlog::ms((now_s() - t_start) * 1000).c_str()),
+        vline("slot", vlog::fmt("preempt  slot %d read %s of %s tokens for a waiting request, kept; 503 Retry-After 1 s  (after %s)", j.slot, vlog::thou(long(read)).c_str(),
+                                vlog::thou(n_prompt).c_str(), vlog::ms((now_s() - j.t_start) * 1000).c_str()),
               vlog::Tone::Warn);
     else if (cfg_.log)
-        std::fprintf(stderr, "serve: %s preempted=1 read=%zu prompt=%d cached=%d slot=%d after %.2fs\n", rq.path.c_str(), read, n_prompt, cached, cur_, now_s() - t_start);
+        std::fprintf(stderr, "serve: %s preempted=1 read=%zu prompt=%d cached=%d slot=%d after %.2fs\n", j.rq.path.c_str(), read, n_prompt, cached, j.slot, now_s() - j.t_start);
 }
 
 bool Service::parse_request(const Value& body, ChatRequest* out, std::string* err) const {
@@ -774,6 +934,12 @@ bool Service::parse_request(const Value& body, ChatRequest* out, std::string* er
         if (!as_number(is, &d) || d != std::floor(d) || d < -1 || d > 1e6) return bad("'id_slot' must be an integer >= -1");
         out->id_slot = int(d);
     }
+    out->band = 0;
+    if (const Value* bd = body.find("band"); bd && !bd->is_null()) {
+        double d = 0;
+        if (!as_number(bd, &d) || d != std::floor(d) || d < 0 || d > 1e6) return bad("'band' must be an integer >= 0");
+        out->band = int(d);
+    }
     out->cache_prompt = true;
     if (const Value* cp = body.find("cache_prompt"); cp && !cp->is_null()) {
         if (!cp->is_bool()) return bad("'cache_prompt' must be a boolean");
@@ -782,6 +948,17 @@ bool Service::parse_request(const Value& body, ChatRequest* out, std::string* er
     if (const Value* so = body.find("stream_options"); so && so->is_dict()) {
         const Value* iu = so->find("include_usage");
         out->include_usage = iu && iu->is_bool() && iu->b();
+    }
+    out->logprobs = 0;
+    if (const Value* lpk = body.find("logprobs"); lpk && !lpk->is_null()) {
+        // OpenAI lets the name carry a bool too (`"logprobs": true` = the top 1), so both shapes are read.
+        if (lpk->is_bool()) out->logprobs = lpk->b() ? 1 : 0;
+        else if (!lpk->is_int() || lpk->i() < 1 || lpk->i() > 20) return bad("'logprobs' must be an integer in [1, 20]");
+        else out->logprobs = int(lpk->i());
+    }
+    if (const Value* tlp = body.find("top_logprobs"); tlp && !tlp->is_null()) {
+        if (!tlp->is_int() || tlp->i() < 0 || tlp->i() > 20) return bad("'top_logprobs' must be an integer in [0, 20]");
+        if (int(tlp->i()) > out->logprobs) out->logprobs = int(tlp->i());  // OpenAI lets either name carry the count
     }
     if (const Value* n = body.find("n"); n && !n->is_null()) {
         if (!n->is_int() || n->i() != 1) return bad("only n = 1 is supported");
@@ -994,8 +1171,8 @@ void Service::handle(const http::Request& rq, http::Conn& conn) {
         put("llamacpp:n_decode_total", "counter", "Total number of llama_decode() calls", gt);
         put("llamacpp:prompt_tokens_seconds", "gauge", "Average prompt throughput in tokens/s.", ps > 0 ? pt / ps : 0.0);
         put("llamacpp:predicted_tokens_seconds", "gauge", "Average generation throughput in tokens/s.", gs > 0 ? gt / gs : 0.0);
-        put("llamacpp:requests_processing", "gauge", "Number of requests processing.", busy_ >= 0 ? 1.0 : 0.0);
-        put("llamacpp:requests_deferred", "gauge", "Number of requests deferred.", 0.0);
+        put("llamacpp:requests_processing", "gauge", "Number of requests processing.", double(std::count_if(slots_.begin(), slots_.end(), [](const Slot& s) { return s.running; })));
+        put("llamacpp:requests_deferred", "gauge", "Number of requests deferred.", double(queue_.size()));
         put("limbo:requests_total", "counter", "Requests answered.", double(stats_.completed.load()));
         put("limbo:checkpoints_total", "counter", "Recurrent-state checkpoints taken.", double(stats_.checkpoints.load()));
         put("limbo:adoptions_total", "counter", "Requests that took another slot's prefix.", double(stats_.adoptions.load()));
@@ -1042,74 +1219,108 @@ void Service::handle(const http::Request& rq, http::Conn& conn) {
 }
 
 void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
-    ++stats_.requests;
-    const double t_start = now_s();
-    rid_ = long(stats_.requests.load());
-    vlog::set_request(rid_);
-    struct RidGuard {
-        long& r;
-        ~RidGuard() {
-            r = 0;
-            vlog::set_request(0);
+    std::unique_ptr<Job> j = prepare(rq, conn);
+    if (!j || admit(*j) != Admit::Started) return;  // nothing else runs here: admitted or refused
+    j->task = run(*j);
+    while (!j->task.done()) {
+        resume(*j);
+        if (!j->task.done() && j->wait == Job::Wait::Step) {
+            Job* one = j.get();
+            decode_step(&one, 1);
         }
-    } rid_guard{rid_};
+    }
+    slots_[size_t(j->slot)].running = false;
+    vlog::settle();
+}
+
+std::unique_ptr<Job> Service::prepare(const http::Request& rq, http::Conn& conn) {
+    ++stats_.requests;
+    auto j = std::make_unique<Job>();
+    j->t_start = now_s();
+    j->rid = long(stats_.requests.load());
+    j->rq = rq;
+    j->conn = &conn;
+    const RidScope rid_scope(rid_, j->rid);
+    auto no = [&](const std::string& why) {
+        reply_error(conn, 400, why);
+        return std::unique_ptr<Job>();
+    };
     Value body;
     std::string err;
-    if (!jinja::json_parse(rq.body, &body, &err)) return reply_error(conn, 400, "invalid JSON: " + err);
-    ChatRequest cr;
-    if (!parse_request(body, &cr, &err)) return reply_error(conn, 400, err);
-    Prompt pr;
-    if (!build_prompt(cr, &pr, &err)) return reply_error(conn, 400, err);
+    if (!jinja::json_parse(rq.body, &body, &err)) return no("invalid JSON: " + err);
+    ChatRequest& cr = j->cr;
+    if (!parse_request(body, &cr, &err)) return no(err);
+    Prompt& pr = j->pr;
+    if (!build_prompt(cr, &pr, &err)) return no(err);
     const int n_prompt = int(pr.tokens.size());
     const int n_ctx = be_.n_ctx();
-    if (n_prompt == 0) return reply_error(conn, 400, "the prompt is empty");
-    if (n_ctx > 0 && n_prompt >= n_ctx)
-        return reply_error(conn, 400, "the prompt has " + std::to_string(n_prompt) + " tokens, the context holds " + std::to_string(n_ctx));
+    if (n_prompt == 0) return no("the prompt is empty");
+    if (n_ctx > 0 && n_prompt >= n_ctx) return no("the prompt has " + std::to_string(n_prompt) + " tokens, the context holds " + std::to_string(n_ctx));
     if (cfg_.log_prompts) std::fprintf(stderr, "serve: prompt (%d tokens):\n%s\n---\n", n_prompt, pr.text.c_str());
 
-    int max_new = cr.max_tokens > 0 ? cr.max_tokens : cfg_.default_max_tokens > 0 ? cfg_.default_max_tokens : n_ctx > 0 ? n_ctx : 4096;
-    if (n_ctx > 0) max_new = std::min(max_new, n_ctx - n_prompt);
+    j->max_new = cr.max_tokens > 0 ? cr.max_tokens : cfg_.default_max_tokens > 0 ? cfg_.default_max_tokens : n_ctx > 0 ? n_ctx : 4096;
+    if (n_ctx > 0) j->max_new = std::min(j->max_new, n_ctx - n_prompt);
+    // The opening every conversation of an agent shares ends at the first message that is not a system message (a template
+    // may put a system message of its own before the client's).
+    for (size_t b = 1; boundary_tok_ >= 0 && b < pr.tokens.size() && !j->opening; ++b) {
+        const bool system = !system_toks_.empty() && b + system_toks_.size() < pr.tokens.size() &&
+                            std::equal(system_toks_.begin(), system_toks_.end(), pr.tokens.begin() + long(b) + 1);
+        if (pr.tokens[b] == boundary_tok_ && !system) j->opening = b;
+    }
+    return j;
+}
 
-    // The slot this request runs in (routed by prefix, or pinned by id_slot or the header) and what it can reuse.
-    size_t opening = 0;  // the first message boundary after position 0: the opening every conversation of an agent shares
-    if (boundary_tok_ >= 0)
-        for (size_t b = 1; b < pr.tokens.size() && !opening; ++b)
-            if (pr.tokens[b] == boundary_tok_) opening = b;
+// The slot the request runs in (routed by prefix, or pinned by id_slot or the header), what it reuses, and its pages.
+Service::Admit Service::admit(Job& j) {
+    const RidScope rid_scope(rid_, j.rid);
+    if (std::all_of(slots_.begin(), slots_.end(), [](const Slot& s) { return s.running; })) return Admit::SlotBusy;
+    const ChatRequest& cr = j.cr;
+    const Prompt& pr = j.pr;
+    // A long opening that a running request is still reading: wait for it, then adopt it instead of reading it twice.
+    j.wants_opening = false;
+    if (cr.cache_prompt && n_snaps_ > 0 && j.opening >= kLongRead && be_.pool().positions > 0) {
+        const auto same = [&](const std::vector<int32_t>& t) { return t.size() >= j.opening && std::equal(t.begin(), t.begin() + long(j.opening), pr.tokens.begin()); };
+        const bool coming = std::any_of(jobs_.begin(), jobs_.end(), [&](const std::unique_ptr<Job>& r) {
+            return !r->task.done() && !r->decoding && slots_[size_t(r->slot)].tape.size() < j.opening && same(r->pr.tokens);
+        });
+        j.wants_opening = coming && std::none_of(slots_.begin(), slots_.end(), [&](const Slot& s) { return s.tape.size() >= j.opening && same(s.tape); });
+        if (j.wants_opening) return Admit::SlotBusy;
+    }
+    const int n_prompt = int(pr.tokens.size());
     const char* how = "only";
-    if (const int hi = route(rq, pr.tokens, opening, cr.id_slot, &how); hi != cur_) {
-        if (!be_.select_slot(hi)) return reply_error(conn, 500, "the backend cannot select that slot", "server_error");
+    const int hi = route_admit(j.rq, pr.tokens, j.opening, cr.id_slot, &how, cr.band);
+    if (slots_[size_t(hi)].running) return Admit::SlotBusy;  // pinned to a slot that is taken
+    if (hi != cur_) {
+        if (!be_.select_slot(hi)) {
+            reply_error(*j.conn, 500, "the backend cannot select that slot", "server_error");
+            return Admit::Refused;
+        }
         cur_ = hi;
     }
-    Slot& ses = slots_[size_t(cur_)];
+    j.slot = hi;
+    j.how = how;
+    Slot& ses = slots_[size_t(hi)];
     if (vl_ >= 1) {
         const size_t nmsg = cr.messages.is_list() ? cr.messages.list().size() : 0;
         const size_t ntools = cr.tools_on ? cr.tools.list().size() : 0;
-        vline("req", vlog::fmt("%s %s  slot %d via %s  prompt %s tok  max %s  temp %.2f  %s  %zu msgs, %zu tools  tape %s", rq.method.c_str(), rq.path.c_str(), cur_, how,
-                               vlog::thou(n_prompt).c_str(), vlog::thou(max_new).c_str(), cr.sampling.temperature, cr.stream ? "stream" : "no-stream", nmsg, ntools,
+        vline("req", vlog::fmt("%s %s  slot %d via %s  prompt %s tok  max %s  temp %.2f  %s  %zu msgs, %zu tools  tape %s", j.rq.method.c_str(), j.rq.path.c_str(), hi, how,
+                               vlog::thou(n_prompt).c_str(), vlog::thou(j.max_new).c_str(), cr.sampling.temperature, cr.stream ? "stream" : "no-stream", nmsg, ntools,
                                vlog::thou(long(ses.tape.size())).c_str()));
     }
-    struct Busy {  // GET /slots answers while this request runs
-        int& b;
-        ~Busy() { b = -1; }
-    } busy_guard{busy_};
-    busy_ = cur_;
     std::vector<int32_t>& tape = ses.tape;
-    ses.used = ++use_clock_;
-    stats_.last_slot = cur_;
 
     // The tape. Continue when the slot has consumed a strict prefix of this prompt. When the prompt diverges
     // inside the tape (or is shorter than it), restore the newest checkpoint at or before the divergence and
     // read on from there; K/V past it is overwritten as it is read, never shifted. Another slot that has read more of the prompt
     // lends it (its pages by reference, its checkpoint's recurrent state copied) when that beats the slot's own tape. With no
     // reuse at all, reset and read everything (a slot taken over from another conversation keeps only the opening it shares).
-    const size_t last = size_t(n_prompt) - 1;
     const bool pooled = be_.pool().positions > 0;
     size_t keep = 0;
     int restored_from = -1, adopted_from = -1;
     const size_t tape_before = tape.size();
     if (cr.cache_prompt) {
-        const Lend ln = pooled && slots_.size() > 1 ? find_lender(cur_, pr.tokens, tape.empty() ? 0 : plan_reuse(ses, pr.tokens).keep) : Lend{};
-        if (ln.from >= 0 && adopt(cur_, ln)) {
+        const Lend ln = pooled && slots_.size() > 1 ? find_lender(hi, pr.tokens, tape.empty() ? 0 : plan_reuse(ses, pr.tokens).keep) : Lend{};
+        if (ln.from >= 0 && adopt(hi, ln)) {
             keep = ln.pos;
             adopted_from = ln.from;
             ++stats_.adoptions;
@@ -1131,41 +1342,304 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         }
     }
     if (keep == 0) {
-        const int pg = vl_ >= 1 ? be_.slot_pages(cur_) : 0;
+        const int pg = vl_ >= 1 ? be_.slot_pages(hi) : 0;
         be_.reset();
         tape.clear();
         release_ckpts(ses, -1);
-        if (pg > 0) vline("pages", vlog::fmt("slot %d reset: %d page%s freed  (%s)", cur_, pg, pg == 1 ? "" : "s", pool_note().c_str()));
+        if (pg > 0) vline("pages", vlog::fmt("slot %d reset: %d page%s freed  (%s)", hi, pg, pg == 1 ? "" : "s", pool_note().c_str()));
     }
+    // The pool: the pages for the whole prompt are taken now, so a prompt that does not fit is refused before anything is sent, and
+    // the answer cannot outgrow what is left (the window of a speculation cycle writes up to 8 positions past the accepted ones).
+    // Idle slots give up their caches first; with other requests running, this one waits for them.
+    if (pooled) {
+        const int pg0 = vl_ >= 1 ? be_.slot_pages(hi) : 0;
+        bool held = false;
+        auto fits = [&] {
+            held = be_.reserve(n_prompt);
+            return held && be_.room(n_prompt) - 8 >= 1;
+        };
+        bool ok = fits();
+        while (!ok && evict_idle(hi)) ok = fits();
+        if (!ok) {
+            cut_(int(tape.size()));
+            if (std::any_of(slots_.begin(), slots_.end(), [](const Slot& s) { return s.running; })) {
+                vline("pages", vlog::fmt("slot %d: no room for %d positions while others run; waiting  %s", hi, n_prompt, pool_note().c_str()), vlog::Tone::Warn);
+                return Admit::NoRoom;
+            }
+            const Backend::Pool pl = be_.pool();
+            const int others = std::max(0, pl.used_pages - be_.slot_pages(hi)) * pl.page;
+            const std::string why = "the prompt needs " + std::to_string(n_prompt) + (held ? " positions and leaves none to answer in" : " positions");
+            reply_error(*j.conn, 400, why + ": the K/V pool holds " + std::to_string(pl.positions) + " positions in all and the other slots take " +
+                                          std::to_string(others) + " of them (--ctx sizes the pool; there is no host tier yet)");
+            return Admit::Refused;
+        }
+        if (vl_ >= 1)
+            vline("pages", vlog::fmt("slot %d takes %d page%s for the prompt (%d -> %d)  %s", hi, be_.slot_pages(hi) - pg0, be_.slot_pages(hi) - pg0 == 1 ? "" : "s", pg0,
+                                     be_.slot_pages(hi), pool_note().c_str()));
+        j.max_new = std::min(j.max_new, be_.room(n_prompt) - 8);
+        j.reserved = n_prompt;
+    } else {
+        j.reserved = INT_MAX;
+    }
+    j.keep = keep;
+    j.tape_before = tape_before;
+    j.restored_from = restored_from;
+    j.adopted_from = adopted_from;
+    ses.running = true;
+    ses.used = ++use_clock_;
+    stats_.last_slot = hi;
     stats_.last_restored_from = restored_from;
     stats_.last_adopted_from = adopted_from;
-    const int cached = int(keep);
     if (vl_ >= 1) {
         const char* src = adopted_from >= 0 ? "adopted from another slot" : restored_from >= 0 ? "checkpoint restore"
                           : keep > 0 ? "the slot's own tape, continued" : !cr.cache_prompt ? "cache_prompt is false" : tape_before ? "diverged with no checkpoint: reset" : "empty slot";
+        const int cached = int(keep);
         vline("cache", vlog::fmt("cached %s of %s (%s)  new %s  via %s%s", vlog::thou(cached).c_str(), vlog::thou(n_prompt).c_str(),
                                  vlog::pct(cached, n_prompt).c_str(), vlog::thou(n_prompt - cached).c_str(), src,
                                  adopted_from >= 0 ? vlog::fmt("  adopted-from %d", adopted_from).c_str() : ""));
     }
-    // The pool: the pages for the whole prompt are taken now, so a prompt that does not fit is refused before anything is sent, and
-    // the answer cannot outgrow what is left (the window of a speculation cycle writes up to 8 positions past the accepted ones).
-    if (pooled) {
-        auto refuse = [&](const std::string& why) {
-            cut_(int(tape.size()));
-            const Backend::Pool pl = be_.pool();
-            const int others = std::max(0, pl.used_pages - be_.slot_pages(cur_)) * pl.page;
-            return reply_error(conn, 400, why + ": the K/V pool holds " + std::to_string(pl.positions) + " positions in all and the other slots take " +
-                                              std::to_string(others) + " of them (--ctx sizes the pool; there is no host tier yet)");
-        };
-        const int pg0 = vl_ >= 1 ? be_.slot_pages(cur_) : 0;
-        if (!be_.reserve(n_prompt)) return refuse("the prompt needs " + std::to_string(n_prompt) + " positions");
-        if (vl_ >= 1)
-            vline("pages", vlog::fmt("slot %d takes %d page%s for the prompt (%d -> %d)  %s", cur_, be_.slot_pages(cur_) - pg0, be_.slot_pages(cur_) - pg0 == 1 ? "" : "s", pg0,
-                                     be_.slot_pages(cur_), pool_note().c_str()));
-        const int room = be_.room(n_prompt) - 8;
-        if (room < 1) return refuse("the prompt needs " + std::to_string(n_prompt) + " positions and leaves none to answer in");
-        max_new = std::min(max_new, room);
+    return Admit::Started;
+}
+
+bool Service::evict_idle(int keep) {
+    int victim = -1;
+    for (int i = 0; i < int(slots_.size()); ++i) {
+        const Slot& s = slots_[size_t(i)];
+        if (i == keep || s.running || be_.slot_pages(i) <= 0) continue;
+        if (victim < 0 || s.used < slots_[size_t(victim)].used) victim = i;
     }
+    if (victim < 0) return false;
+    Slot& s = slots_[size_t(victim)];
+    const int back = cur_, pages = be_.slot_pages(victim);
+    const size_t n = s.tape.size();
+    select_slot_(victim);
+    be_.reset();
+    s.tape.clear();
+    s.band = 0;
+    release_ckpts(s, -1);
+    if (back >= 0) select_slot_(back);
+    vline("slot", vlog::fmt("evicted slot %d (idle): %s tokens, %d page%s back to the pool  %s", victim, vlog::thou(long(n)).c_str(), pages, pages == 1 ? "" : "s",
+                            pool_note().c_str()),
+          vlog::Tone::Warn);
+    return be_.slot_pages(victim) == 0;
+}
+
+bool Service::grow(Job& j, int positions) {
+    if (positions <= j.reserved) return true;
+    const Backend::Pool pl = be_.pool();
+    int to = pl.page > 0 ? (positions + pl.page - 1) / pl.page * pl.page : positions;
+    if (be_.n_ctx() > 0) to = std::max(positions, std::min(to, be_.n_ctx()));
+    for (;;) {
+        if (be_.reserve(to)) {
+            j.reserved = to;
+            return true;
+        }
+        if (to > positions && be_.reserve(positions)) {
+            j.reserved = positions;
+            return true;
+        }
+        if (!evict_idle(j.slot)) return false;
+    }
+}
+
+// ---- the scheduler --------------------------------------------------------------------------------
+
+void Service::resume(Job& j) {
+    const RidScope rid_scope(rid_, j.rid);
+    select_slot_(j.slot);
+    j.task.h.resume();
+    if (j.task.h.done() && j.task.h.promise().error) {
+        std::string what = "unknown";
+        try {
+            std::rethrow_exception(j.task.h.promise().error);
+        } catch (const std::exception& e) {
+            what = e.what();
+        } catch (...) {
+        }
+        std::fprintf(stderr, "serve: request failed: %s\n", what.c_str());
+        select_slot_(j.slot);
+        be_.reset();
+        slots_[size_t(j.slot)].tape.clear();
+        release_ckpts(slots_[size_t(j.slot)], -1);
+        if (!j.conn->headers_sent()) j.conn->respond(500, "application/json", error_json(what, "server_error"));
+    }
+}
+
+void Service::decode_step(Job* const* jobs, int n) {
+    if (n == 1) {
+        Job& j = *jobs[0];
+        const RidScope rid_scope(rid_, j.rid);
+        try {
+            select_slot_(j.slot);
+            if (j.row.pick && j.row.room > 1) j.row.n = be_.decode_spec(j.row.token, j.row.pos, j.row.room, *j.row.pick, j.row.next);
+            else if (j.row.want_logits) j.row.logits = be_.forward(j.row.token, j.row.pos, true);
+            else j.row.greedy = be_.forward_greedy(j.row.token, j.row.pos);
+        } catch (const std::exception& e) {
+            j.failed = true;
+            j.error = e.what();
+        }
+        return;
+    }
+    std::vector<Backend::Row> rows;
+    for (int i = 0; i < n; ++i) rows.push_back(jobs[i]->row);
+    bool ok = false;
+    std::string why = "the batched step failed";
+    try {
+        ok = be_.forward_batch(rows.data(), n);
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    cur_ = -1;  // the backend may have moved
+    for (int i = 0; i < n; ++i) {
+        jobs[i]->row = rows[size_t(i)];
+        if (!ok) {
+            jobs[i]->failed = true;
+            jobs[i]->error = why;
+        }
+    }
+}
+
+void Service::tick() {
+    // Admission in arrival order. A request pinned to a taken slot lets the next ones pass; one without pool room does not.
+    for (size_t i = 0; i < queue_.size();) {
+        Job& q = *queue_[i];
+        if (q.conn->peer_gone()) {
+            ++stats_.aborted;
+            queue_.erase(queue_.begin() + long(i));
+            continue;
+        }
+        if (q.blocked_at == freed_) break;
+        Admit a = Admit::Refused;
+        try {
+            a = admit(q);
+        } catch (const std::exception& e) {  // the backend failed under it: its slot starts over
+            if (q.slot >= 0) {
+                select_slot_(q.slot);
+                be_.reset();
+                slots_[size_t(q.slot)].tape.clear();
+                release_ckpts(slots_[size_t(q.slot)], -1);
+            }
+            reply_error(*q.conn, 500, std::string("backend failure: ") + e.what(), "server_error");
+        }
+        if (a == Admit::SlotBusy) {
+            ++i;
+            continue;
+        }
+        if (a == Admit::NoRoom) {
+            q.blocked_at = freed_;
+            break;
+        }
+        std::unique_ptr<Job> j = std::move(queue_[i]);
+        queue_.erase(queue_.begin() + long(i));
+        if (a == Admit::Started) {
+            j->task = run(*j);
+            jobs_.push_back(std::move(j));
+        }
+    }
+    // Speculation cycles, then at most one piece of one prompt. Short reads go at once, so a new request joins the batch soon.
+    // While answers are decoding, a piece of a long read that took T is followed by T of decoding before the next such piece.
+    const bool decoding = std::any_of(jobs_.begin(), jobs_.end(), [](const std::unique_ptr<Job>& j) { return j->decoding; });
+    const double t_cycles = now_s();
+    for (const std::unique_ptr<Job>& j : jobs_)
+        if (!j->task.done() && j->wait == Job::Wait::Cycle) resume(*j);
+    owed_ -= now_s() - t_cycles;
+    if (owed_ < 0 || !decoding) owed_ = 0;
+    for (size_t k = 0, n = jobs_.size(); k < n; ++k) {
+        const size_t i = (turn_next_ + k) % n;
+        Job& j = *jobs_[i];
+        if (j.task.done() || j.wait != Job::Wait::Turn) continue;
+        const bool long_read = j.pr.tokens.size() >= slots_[size_t(j.slot)].tape.size() + kLongRead;
+        if (long_read && owed_ > 0) continue;
+        turn_next_ = i + 1;
+        const double t_read = now_s();
+        resume(j);
+        if (long_read && decoding) owed_ += now_s() - t_read;
+        break;
+    }
+    // Every job at a decode step takes it now, as many at once as the backend can.
+    std::vector<Job*> at;
+    for (const std::unique_ptr<Job>& j : jobs_)
+        if (!j->task.done() && j->wait == Job::Wait::Step) at.push_back(j.get());
+    const size_t most = size_t(std::max(1, be_.batch_max()));
+    const double t_steps = now_s();
+    for (size_t a = 0; a < at.size(); a += most) {
+        const int m = int(std::min(most, at.size() - a));
+        decode_step(at.data() + a, m);
+        for (int i = 0; i < m; ++i) resume(*at[a + size_t(i)]);
+    }
+    owed_ -= now_s() - t_steps;
+    for (size_t i = 0; i < jobs_.size();) {
+        if (!jobs_[i]->task.done()) {
+            ++i;
+            continue;
+        }
+        slots_[size_t(jobs_[i]->slot)].running = false;
+        jobs_.erase(jobs_.begin() + long(i));
+        ++freed_;
+    }
+}
+
+void Service::serve(http::Server& server, const std::atomic<bool>& stop) {
+    concurrent_ = true;
+    while (!stop.load(std::memory_order_relaxed)) {
+        http::Server::Incoming in;
+        int wait = jobs_.empty() && queue_.empty() ? 50 : 0;
+        for (int k = 0; k < 64 && server.next(&in, wait); ++k, wait = 0) {
+            const http::Request& rq = in.request;
+            const bool chat = rq.method == "POST" && (rq.path == "/v1/chat/completions" || rq.path == "/chat/completions") && authorized(rq);
+            try {
+                if (!chat) handle(rq, *in.conn);
+                else {
+                    // Bound both retained request bodies and the number of deferred jobs. The HTTP
+                    // body limit applies per request; without an aggregate limit many valid requests
+                    // can still exhaust host memory while all inference slots are busy.
+                    size_t retained_body_bytes = 0;
+                    for (const auto& running : jobs_) retained_body_bytes += running->rq.body.size();
+                    for (const auto& queued : queue_) retained_body_bytes += queued->rq.body.size();
+                    const bool full = queue_.size() >= cfg_.max_queued_requests ||
+                                      retained_body_bytes > cfg_.max_pending_body_bytes ||
+                                      rq.body.size() > cfg_.max_pending_body_bytes - retained_body_bytes;
+                    if (full) {
+                        ++stats_.rejected;
+                        in.conn->respond(503, "application/json",
+                                         error_json("server request queue is full; retry later", "server_error"),
+                                         {{"Retry-After", "1"}});
+                    } else if (std::unique_ptr<Job> j = prepare(rq, *in.conn)) {
+                        j->own = std::move(in.conn);
+                        queue_.push_back(std::move(j));
+                    }
+                }
+            } catch (const std::exception& e) {
+                if (in.conn && !in.conn->headers_sent()) in.conn->respond(500, "application/json", error_json(e.what(), "server_error"));
+            }
+            in.conn.reset();
+        }
+        tick();
+        if (jobs_.empty() && queue_.empty()) vlog::settle();   // between turns, never inside one
+    }
+    for (const std::unique_ptr<Job>& j : jobs_) slots_[size_t(j->slot)].running = false;
+    jobs_.clear();
+    queue_.clear();
+    concurrent_ = false;
+}
+
+Task Service::run(Job& j) {
+    const http::Request& rq = j.rq;
+    http::Conn& conn = *j.conn;
+    const ChatRequest& cr = j.cr;
+    const Prompt& pr = j.pr;
+    Slot& ses = slots_[size_t(j.slot)];
+    std::vector<int32_t>& tape = ses.tape;
+    const int n_prompt = int(pr.tokens.size());
+    const size_t last = size_t(n_prompt) - 1;
+    const size_t keep = j.keep;
+    const int cached = int(keep), restored_from = j.restored_from, adopted_from = j.adopted_from, max_new = j.max_new;
+    const double t_start = j.t_start;
+    const char* how = j.how;
+    // Another request is decoding: this one's steps are batched with it, and speculation stands down.
+    auto contended = [&] {
+        return std::any_of(jobs_.begin(), jobs_.end(), [&](const std::unique_ptr<Job>& o) { return o.get() != &j && o->decoding && !o->task.done(); });
+    };
 
     const std::string id = new_id("chatcmpl-");
     const int64_t created = int64_t(std::time(nullptr));
@@ -1180,12 +1654,13 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         c.set("model", Value::string(model));
         return c;
     };
-    auto delta_chunk = [&](Value delta, const Value& finish) {
+    auto delta_chunk = [&](Value delta, const Value& finish, const Value& logprobs) {
         Value c = base_chunk("chat.completion.chunk");
         Value ch = Value::object();
         ch.set("index", Value::integer(0));
         ch.set("delta", std::move(delta));
         ch.set("finish_reason", finish);
+        if (!logprobs.is_null()) ch.set("logprobs", logprobs);
         Value choices = Value::array();
         choices.push(ch);
         c.set("choices", choices);
@@ -1198,12 +1673,46 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         if (!conn.write_chunk(sse(v))) aborted = true;
         last_write = now_s();
     };
+    // logprobs the way vLLM and llama-server report them: the chosen token's log-probability and the top few
+    // alternatives, one entry per generated token in generation order. v1 reports what the request path saw — the
+    // speculation window stands down when logprobs are asked (below), so every recorded entry is one real step.
+    // Streamed deltas may merge or split tokens' text, so the whole table rides the final chunk instead of riding
+    // the deltas; aligning deltas to tokens is a later job.
+    struct LpEntry {
+        int32_t tok = -1;
+        float lp = 0.f;
+        std::vector<std::pair<int32_t, float>> top;
+    };
+    std::vector<LpEntry> lps;
+    auto lp_json = [&]() {
+        auto entry = [&](int32_t tk, float lp) {
+            const std::string s = tok_.decode(&tk, 1);
+            Value o = Value::object();
+            Value bytes = Value::array();
+            for (unsigned char c : s) bytes.push(Value::integer(c));
+            o.set("token", Value::string(s));
+            o.set("bytes", bytes);
+            o.set("logprob", Value::number(lp));
+            return o;
+        };
+        Value content = Value::array();
+        for (const LpEntry& e : lps) {
+            Value o = entry(e.tok, e.lp);
+            Value top = Value::array();
+            for (const std::pair<int32_t, float>& kv : e.top) top.push(entry(kv.first, kv.second));
+            o.set("top_logprobs", top);
+            content.push(o);
+        }
+        Value out = Value::object();
+        out.set("content", content);
+        return out;
+    };
     if (stream) {
         if (!conn.begin_stream()) aborted = true;
         Value d = Value::object();
         d.set("role", Value::string("assistant"));
         d.set("content", Value::string(""));
-        if (!aborted) send_chunk(delta_chunk(d, Value::null()));
+        if (!aborted) send_chunk(delta_chunk(d, Value::null(), Value::null()));
     }
 
     // ---- the message being built ----
@@ -1232,7 +1741,7 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
                     Value arr = Value::array();
                     arr.push(call_json(e.call, true, call_index));
                     d.set("tool_calls", arr);
-                    if (!aborted) send_chunk(delta_chunk(d, Value::null()));
+                    if (!aborted) send_chunk(delta_chunk(d, Value::null(), Value::null()));
                 } else tool_calls_json.push(call_json(e.call, false, call_index));
                 ++call_index;
                 continue;
@@ -1243,7 +1752,7 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
             if (stream && !aborted) {
                 Value d = Value::object();
                 d.set(e.kind == chat::Event::Reasoning ? "reasoning_content" : "content", Value::string(e.text));
-                send_chunk(delta_chunk(d, Value::null()));
+                send_chunk(delta_chunk(d, Value::null(), Value::null()));
             }
         }
         events.clear();
@@ -1258,11 +1767,48 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         Sampler sampler(cr.sampling, uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) ^ counter_);
         const bool greedy = cr.sampling.temperature <= 0;
         const int nv = be_.n_vocab();
-        // One backend step on `tok` at `pos`, and the token chosen from its logits. Temperature 0 asks the
-        // backend for the greedy token alone (a GPU backend then never copies the logits to the host).
-        auto choose = [&](int32_t tok, int pos) -> int32_t {
-            if (greedy) return be_.forward_greedy(tok, pos);
-            return sampler.sample(be_.forward(tok, pos, true), nv);
+        // The selected token's log-probability plus the row's top few, in place: O(n_vocab) per generated token, nothing
+        // against the step's own cost. log-sum-exp with the max cancelled first; the top few by nth_element.
+        const int lpk = std::min(cr.logprobs, nv);
+        std::vector<std::pair<float, int>> lpbuf;
+        auto record = [&](const float* lg, int32_t pick_tok) {
+            if (lpbuf.empty()) lpbuf.resize(size_t(nv));
+            for (int i = 0; i < nv; ++i) lpbuf[size_t(i)] = { lg[i], i };
+            if (lpk > 0)
+                std::nth_element(lpbuf.begin(), lpbuf.begin() + (lpk - 1), lpbuf.end(),
+                                 [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+            float mx = lg[0];
+            for (int i = 1; i < nv; ++i)
+                if (lg[i] > mx) mx = lg[i];
+            double sum = 0.0;
+            for (int i = 0; i < nv; ++i) sum += std::exp(double(lg[i]) - double(mx));
+            const float lse = mx + float(std::log(sum));
+            LpEntry e;
+            e.tok = pick_tok;
+            e.lp = lg[pick_tok] - lse;
+            for (int i = 0; i < lpk; ++i) e.top.push_back({ lpbuf[size_t(i)].second, lpbuf[size_t(i)].first - lse });
+            std::sort(e.top.begin(), e.top.end(), [](const std::pair<int32_t, float>& a, const std::pair<int32_t, float>& b) { return a.second > b.second; });
+            lps.push_back(std::move(e));
+        };
+        // One backend step on `tok` at `pos` (ask), and the token chosen from its logits (chosen). Temperature 0 asks the
+        // backend for the greedy token alone (a GPU backend then never copies the logits to the host) — unless
+        // logprobs were asked: then the row crosses to the host once and feeds both the choice and the record.
+        auto ask = [&](int32_t tok, int pos) {
+            j.row.slot = j.slot;
+            j.row.token = tok;
+            j.row.pos = pos;
+            j.row.want_logits = !(greedy && cr.logprobs <= 0);
+            j.row.greedy = -1;
+            j.row.logits = nullptr;
+            j.row.pick = nullptr;
+            j.row.room = 1;
+            j.row.n = 0;
+        };
+        auto chosen = [&](const Backend::Row& row) -> int32_t {
+            if (!row.want_logits) return row.greedy;
+            const int32_t next = greedy ? Sampler::argmax(row.logits, nv) : sampler.sample(row.logits, nv);
+            if (cr.logprobs > 0) record(row.logits, next);
+            return next;
         };
         // Between backend calls: let other connections be served, notice a client that left, keep the stream alive.
         auto yield_ = [&]() {
@@ -1302,11 +1848,12 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
             for (size_t k = 0; k < bounds.size(); ++k) {
                 const size_t b = bounds[k];
                 if (b < keep) continue;
-                const Kind kind = user_turn && k + 1 == bounds.size() ? Kind::Head : k == 0 ? Kind::Root : Kind::Plain;
+                const Kind kind = user_turn && k + 1 == bounds.size() ? Kind::Head : b == j.opening ? Kind::Root : Kind::Plain;
                 if (b != keep) {
                     // The user turn's own checkpoint only needs the piece before it to be a batch; the others need both sides.
                     const size_t before = kind == Kind::Head ? size_t(std::max(1, be_.prefill_batch_min())) : min_piece;
-                    const size_t after = kind == Kind::Head ? 0 : min_piece;
+                    // the end of the opening is what other conversations adopt: it only needs a batch after it too
+                    const size_t after = kind == Kind::Head ? 0 : kind == Kind::Root ? size_t(std::max(1, be_.prefill_batch_min())) : min_piece;
                     if (b - prev < before || last - b < after) continue;
                 }
                 cuts.push_back(b);
@@ -1317,7 +1864,6 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
 
         // The prompt without its logits, in the backend's chunks; the last token runs the head and gives the first sample.
         const size_t chunk = size_t(std::max(1, be_.prefill_chunk()));
-        be_.prompt_end(int(last) + 1);
         size_t next_cut = 0;
         // -v: the prompt is reported in pieces (up to each checkpoint, or 16,384 tokens when they are further apart). A piece is
         // closed with a sync, so its time is its own; the extra syncs only exist while the log is on.
@@ -1341,6 +1887,7 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         };
         // A prime (max_tokens 1, not streamed: the 503 needs unsent headers) steps aside for a waiting request after any piece.
         const bool yields = cr.max_tokens == 1 && !stream;
+        if (last > keep) be_.prompt_ahead(pr.tokens.data(), int(last), int(keep));
         for (size_t i = keep; i < last && client_ok();) {
             while (next_cut < cuts.size() && cuts[next_cut] < i) ++next_cut;
             if (vl_ >= 1 && i > piece_from && next_cut < cuts.size() && cuts[next_cut] == i) piece_done(i, true);
@@ -1349,27 +1896,30 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
                 ++next_cut;
             }
             if (yields && i > keep) {  // the tape is exactly what was read: consecutive, last piece whole
-                const bool w = conn.waiting();
+                const bool w = concurrent_ ? std::any_of(queue_.begin(), queue_.end(), [](const std::unique_ptr<Job>& q) { return !q->wants_opening; }) : conn.waiting();
                 if (vl_ >= 2 && !w) vline("yield", vlog::fmt("after %s of %s prompt tokens: no request waiting, reading on", vlog::thou(long(i)).c_str(), vlog::thou(n_prompt).c_str()));
                 if (w) {
-                    preempt(rq, conn, ses, n_prompt, cached, t_start);
-                    return;
+                    preempt(j);
+                    co_return;
                 }
             }
             const size_t stop = next_cut < cuts.size() ? std::min(cuts[next_cut], last) : last;
-            const size_t n = std::min(chunk, stop - i);
+            const size_t n = std::min(chunk, stop - i);  // never cut for the others' sake: a piece has a large fixed cost
+            be_.prompt_end(int(last) + 1);
             be_.prefill(pr.tokens.data() + i, int(n), int(i));
             tape.insert(tape.end(), pr.tokens.begin() + long(i), pr.tokens.begin() + long(i + n));
             i += n;
             if (yields) be_.sync();  // the check above then sees the device at the tape's end, not a few pieces behind it
             if (vl_ >= 1 && i - piece_from >= 16384 && !(next_cut < cuts.size() && cuts[next_cut] == i)) piece_done(i, false);
+            if (i < last) co_await Suspend{j, Job::Wait::Turn};
         }
         int32_t t = -1;
         if (!aborted && client_ok()) {
             if (vl_ >= 1 && last > piece_from) piece_done(last, true);
             if (next_cut < cuts.size() && cuts[next_cut] == last) take_ckpt(ses, last, cut_kind[next_cut]);
             const double t_head = now_s();
-            t = choose(pr.tokens[last], int(last));
+            ask(pr.tokens[last], int(last));
+            t = chosen(co_await StepOf{j});
             tape.push_back(pr.tokens[last]);
             if (vl_ >= 1) vline("prefill", vlog::fmt("last token + first sample  %s", vlog::ms((now_s() - t_head) * 1000).c_str()));
         }
@@ -1382,13 +1932,16 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         bool stop_hit = false;
         // Speculation: a run of the backend can choose several tokens at once. `known` holds those after t; all but the last
         // were read already (they are on the tape), so while it is not empty t is not fed again.
-        const bool spec = cfg_.speculate && be_.spec_ready();
+        // Speculation stands down when logprobs are asked: a speculation window's rows are sampled for acceptance, not
+        // recorded, and v1 would rather report fewer tokens than fewer-true ones.
+        const bool spec = cfg_.speculate && be_.spec_ready() && cr.logprobs <= 0;
         Backend::SpecPick pick;
         pick.greedy = greedy;
         pick.row = [&](const float* lg, int32_t draft, bool* kept) { return sampler.sample_draft(lg, nv, draft, kept); };
         pick.stop = [&](int32_t tok) { return is_eog(tok); };
         std::deque<int32_t> known;
-        std::vector<int32_t> run(64);
+        std::vector<int32_t> window(64);
+        j.decoding = true;
         while (!aborted) {
             ++n_gen;
             if (is_eog(t)) {
@@ -1421,16 +1974,36 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
                 continue;
             }
             const int32_t fed = t;
-            if (spec) {
-                const int room = std::max(1, std::min(max_new - n_gen, int(run.size())));
-                const int n = be_.decode_spec(fed, int(tape.size()), room, pick, run.data());
+            const int pos = int(tape.size());
+            if (!grow(j, pos + 1)) {  // the pool is full of running requests
+                cut_(pos);
+                finish = "length";
+                break;
+            }
+            const int ahead = be_.n_ctx() > 0 ? std::min(pos + 9, be_.n_ctx()) : pos + 9;  // the positions a run of guesses may reach
+            if (spec && !contended() && grow(j, ahead)) {
+                const int room = std::max(1, std::min(max_new - n_gen, int(window.size())));
+                const int n = be_.decode_spec(fed, pos, room, pick, window.data());
                 tape.push_back(fed);
-                for (int j = 0; j + 1 < n; ++j) tape.push_back(run[size_t(j)]);
-                for (int j = 1; j < n; ++j) known.push_back(run[size_t(j)]);
-                t = run[0];
-            } else {
-                t = choose(fed, int(tape.size()));
+                for (int k = 0; k + 1 < n; ++k) tape.push_back(window[size_t(k)]);
+                for (int k = 1; k < n; ++k) known.push_back(window[size_t(k)]);
+                t = window[0];
+                co_await Suspend{j, Job::Wait::Cycle};
+            } else {  // others are decoding: the step is batched with theirs, and guesses take the pass's spare rows
+                ask(fed, pos);
+                if (spec && grow(j, ahead)) {
+                    j.row.pick = &pick;
+                    j.row.room = std::max(1, std::min({max_new - n_gen, 8, ahead - pos - 1}));
+                }
+                const Backend::Row& r = co_await StepOf{j};
                 tape.push_back(fed);
+                if (r.n > 0) {
+                    for (int k = 0; k + 1 < r.n; ++k) tape.push_back(r.next[k]);
+                    for (int k = 1; k < r.n; ++k) known.push_back(r.next[k]);
+                    t = r.next[0];
+                } else {
+                    t = chosen(r);
+                }
             }
         }
         t_decode = now_s() - t1;
@@ -1456,10 +2029,10 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         release_ckpts(ses, -1);
         stats_.tape_tokens = 0;
         ++stats_.aborted;
-        if (vl_ >= 1) vline("error", vlog::fmt("backend failure: %s; slot %d reset", e.what(), cur_), vlog::Tone::Bad);
+        if (vl_ >= 1) vline("error", vlog::fmt("backend failure: %s; slot %d reset", e.what(), j.slot), vlog::Tone::Bad);
         else if (cfg_.log) std::fprintf(stderr, "serve: backend failure: %s\n", e.what());
         if (!conn.headers_sent()) conn.respond(500, "application/json", "{\"error\":{\"message\":\"backend failure\",\"type\":\"server_error\",\"param\":null,\"code\":null}}");
-        return;
+        co_return;
     }
 
     stats_.last_prompt_tokens = n_prompt;
@@ -1474,11 +2047,11 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         ++stats_.aborted;
         if (vl_ >= 1)
             vline("warn", vlog::fmt("client left: prompt %s cached %s gen %s after %s  (slot %d keeps %s tokens)", vlog::thou(n_prompt).c_str(), vlog::thou(cached).c_str(),
-                                    vlog::thou(n_gen).c_str(), vlog::ms((now_s() - t_start) * 1000).c_str(), cur_, vlog::thou(long(tape.size())).c_str()),
+                                    vlog::thou(n_gen).c_str(), vlog::ms((now_s() - t_start) * 1000).c_str(), j.slot, vlog::thou(long(tape.size())).c_str()),
                   vlog::Tone::Warn);
         else if (cfg_.log)
             std::fprintf(stderr, "serve: client left: prompt=%d cached=%d gen=%d after %.2fs\n", n_prompt, cached, n_gen, now_s() - t_start);
-        return;
+        co_return;
     }
     ++stats_.completed;
     vlog::note(stats_.completed.load(std::memory_order_relaxed));
@@ -1492,7 +2065,7 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
     const int n_new = n_prompt - cached;
     auto rate = [](int n, double s) { return s > 0 ? n / s : 0.0; };
     Value timings = Value::object();
-    timings.set("slot", Value::integer(cur_));
+    timings.set("slot", Value::integer(j.slot));
     if (adopted_from >= 0) timings.set("adopted_from", Value::integer(adopted_from));
     timings.set("cache_n", Value::integer(cached));
     timings.set("prompt_n", Value::integer(n_new));
@@ -1512,7 +2085,7 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
     usage.set("prompt_tokens_details", det);
 
     if (stream) {
-        Value fin = delta_chunk(Value::object(), Value::string(finish));
+        Value fin = delta_chunk(Value::object(), Value::string(finish), cr.logprobs > 0 ? lp_json() : Value::null());
         fin.set("usage", usage);
         fin.set("timings", timings);
         send_chunk(fin);
@@ -1536,6 +2109,7 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         ch.set("index", Value::integer(0));
         ch.set("message", m);
         ch.set("finish_reason", Value::string(finish));
+        if (cr.logprobs > 0) ch.set("logprobs", lp_json());
         Value choices = Value::array();
         choices.push(ch);
         Value r = base_chunk("chat.completion");
@@ -1549,14 +2123,14 @@ void Service::chat_completions(const http::Request& rq, http::Conn& conn) {
         vline("decode", vlog::fmt("%s tok in %s  %s  finish %s%s%s", vlog::thou(n_gen).c_str(), vlog::ms(t_decode * 1000).c_str(), vlog::rate(n_gen, t_decode).c_str(),
                                   finish.c_str(), sp.empty() ? "" : "  spec ", sp.c_str()));
         const Backend::Pool pl = be_.pool();
-        vline("done", vlog::fmt("%s  slot %d  prompt %s (cached %s) + gen %s  wall %s  tape %s  ckpts %zu%s%s", rq.path.c_str(), cur_, vlog::thou(n_prompt).c_str(),
+        vline("done", vlog::fmt("%s  slot %d  prompt %s (cached %s) + gen %s  wall %s  tape %s  ckpts %zu%s%s", rq.path.c_str(), j.slot, vlog::thou(n_prompt).c_str(),
                                 vlog::thou(cached).c_str(), vlog::thou(n_gen).c_str(), vlog::ms((now_s() - t_start) * 1000).c_str(), vlog::thou(long(tape.size())).c_str(),
                                 ses.ck.size(), pl.positions > 0 ? "  " : "", pool_note().c_str()),
               vlog::Tone::Good);
     } else if (cfg_.log) {
         char tapeinfo[200] = "";
         if (n_snaps_ > 0 || slots_.size() > 1) {
-            int n = std::snprintf(tapeinfo, sizeof tapeinfo, " slot=%d via=%s ckpts=%zu restored_at=%d", cur_, how, ses.ck.size(), restored_from);
+            int n = std::snprintf(tapeinfo, sizeof tapeinfo, " slot=%d via=%s ckpts=%zu restored_at=%d", j.slot, how, ses.ck.size(), restored_from);
             if (adopted_from >= 0 && n > 0 && size_t(n) < sizeof tapeinfo) n += std::snprintf(tapeinfo + n, sizeof tapeinfo - size_t(n), " adopted_from=%d", adopted_from);
             if (const Backend::Pool pl = be_.pool(); pl.positions > 0 && n > 0 && size_t(n) < sizeof tapeinfo)
                 std::snprintf(tapeinfo + n, sizeof tapeinfo - size_t(n), " pool=%d/%dpg shared=%d", pl.used_pages, pl.total_pages, pl.shared_pages);
@@ -1580,18 +2154,31 @@ void usage(const MainSpec& spec) {
     std::fprintf(stderr,
                  "usage: %s -m model.gguf | -hf org/repo[:QUANT]  [--host 127.0.0.1] [--port 8080] [--ctx auto|N|max] [--threads 6]\n"
                  "                   [--model-name NAME] [--max-tokens N (0: to the context end)] [--temperature T] [--top-k K]\n"
-                 "                   [--top-p P] [--min-p P] [--log-prompts] [--quiet] [-v | -vv]\n"
+                 "                   [--top-p P] [--min-p P] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv]\n"
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
-                 "                   [--checkpoints 8] [--checkpoint-gap 64] [--preserve-thinking on|off]\n"
-                 "                   [--slots 1 (alias --sessions)] [--vram-reserve-mib 768]%s\n",
+                 "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap 64] [--preserve-thinking on|off]\n"
+                 "                   [--slots 1 (requests served side by side; aliases --parallel -np --sessions)] [--vram-reserve-mib 768]%s\n",
                  spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4] [--prefill-planes 2]\n                   [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K]\n                   [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)]" : "");
 }
 
 }  // namespace
 
+SamplerParams model_sampling(const gguf::File& g, SamplerParams s) {
+    auto in = [&](const char* key, double lo, double hi) -> std::optional<double> {
+        const auto v = g.get_float(key);
+        return v && *v >= lo && *v <= hi ? v : std::nullopt;
+    };
+    if (auto v = in("general.sampling.temp", 0, 10)) s.temperature = *v;
+    if (auto v = in("general.sampling.top_k", 0, 1e9)) s.top_k = int(*v);
+    if (auto v = in("general.sampling.top_p", 0, 1)) s.top_p = *v;
+    if (auto v = in("general.sampling.min_p", 0, 1)) s.min_p = *v;
+    return s;
+}
+
 int run_main(int argc, char** argv, const MainSpec& spec) {
     MainOptions o;
-    bool have_model = false;
+    bool have_model = false, checkpoints_set = false;
+    std::optional<double> temperature, top_k, top_p, min_p;  // flags: they beat the model file
     for (int i = 1; i < argc; ++i) {
         auto is = [&](const char* a) { return std::strcmp(argv[i], a) == 0; };
         auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -1610,10 +2197,10 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if ((is("-t") || is("--threads")) && (v = val())) o.threads = std::atoi(v);
         else if (is("--model-name") && (v = val())) o.name = v;
         else if (is("--max-tokens") && (v = val())) o.cfg.default_max_tokens = std::atoi(v);
-        else if (is("--temperature") && (v = val())) o.cfg.sampling.temperature = std::atof(v);
-        else if (is("--top-k") && (v = val())) o.cfg.sampling.top_k = std::atoi(v);
-        else if (is("--top-p") && (v = val())) o.cfg.sampling.top_p = std::atof(v);
-        else if (is("--min-p") && (v = val())) o.cfg.sampling.min_p = std::atof(v);
+        else if (is("--temperature") && (v = val())) temperature = std::atof(v);
+        else if (is("--top-k") && (v = val())) top_k = std::atoi(v);
+        else if (is("--top-p") && (v = val())) top_p = std::atof(v);
+        else if (is("--min-p") && (v = val())) min_p = std::atof(v);
         else if (spec.gpu && is("--min-free-gb") && (v = val())) o.min_free_gb = std::atof(v);
         else if (spec.gpu && is("--kv") && (v = val())) o.kv = v;
         else if (spec.gpu && is("--prefill-planes") && (v = val())) o.prefill_planes = std::atoi(v);
@@ -1630,9 +2217,9 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (spec.gpu && is("--draft-k") && (v = val())) o.draft_k = std::atoi(v);
         else if (spec.gpu && is("--loopcd-omega") && (v = val())) o.loopcd_omega = std::atof(v);
         else if (spec.gpu && is("--loopcd-ref-iter") && (v = val())) o.loopcd_ref_iter = std::atoi(v);
-        else if (is("--checkpoints") && (v = val())) o.cfg.checkpoints = std::atoi(v);
+        else if (is("--checkpoints") && (v = val())) o.cfg.checkpoints = std::atoi(v), checkpoints_set = true;
         else if (is("--checkpoint-gap") && (v = val())) o.cfg.checkpoint_gap = std::atoi(v);
-        else if ((is("--slots") || is("--sessions")) && (v = val())) o.cfg.slots = std::atoi(v);
+        else if ((is("--slots") || is("--sessions") || is("--parallel") || is("-np")) && (v = val())) o.cfg.slots = std::atoi(v);
         else if (is("--vram-reserve-mib") && (v = val())) o.cfg.vram_reserve_mib = std::atoi(v);
         else if (is("--api-key") && (v = val())) {
             if (!*v) {
@@ -1642,7 +2229,8 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
             o.cfg.api_keys.emplace_back(v);
         } else if (is("--log-prompts")) o.cfg.log_prompts = true;
         else if (is("-v") || is("--verbose")) o.cfg.verbose = std::max(o.cfg.verbose, 1);
-        else if (is("-vv") || is("--vvv")) o.cfg.verbose = 2;
+        else if (is("-vv")) o.cfg.verbose = 2;
+        else if (is("-vvv") || is("--vvv")) { o.cfg.verbose = 2; vlog::note_pace(); }
         else if (is("--quiet")) o.cfg.log = false;
         else {
             usage(spec);
@@ -1659,6 +2247,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
                      o.loopcd_omega);
         return 2;
     }
+    if (!checkpoints_set && o.cfg.slots <= 64) o.cfg.checkpoints = std::max(o.cfg.checkpoints, 2 * o.cfg.slots);  // two per slot
     if (spec.gpu && o.loopcd_ref_iter < 1) {
         std::fprintf(stderr, "%s: --loopcd-ref-iter takes a loop iteration of at least 1, not %d\n", spec.prog, o.loopcd_ref_iter);
         return 2;
@@ -1716,8 +2305,8 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         return 1;
     }
     std::unique_ptr<Backend> backend;
+    vlog::set_color(o.cfg.log && vlog::stderr_wants_color());
     if (o.cfg.log && o.cfg.verbose >= 1) {
-        vlog::set_color(vlog::stderr_wants_color());
         vlog::line("boot", vlog::fmt("%s  verbose %d  model %s  ctx %s  slots %d  checkpoints %d", spec.prog, o.cfg.verbose, o.model.c_str(), vlog::thou(o.ctx).c_str(), o.cfg.slots,
                                      o.cfg.checkpoints));
     }
@@ -1737,6 +2326,15 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     o.cfg.model_path = sl == std::string::npos ? o.model : o.model.substr(sl + 1);
     if (o.cfg.log && o.cfg.verbose >= 1) vlog::line("boot", vlog::fmt("backend open in %s", vlog::ms((now_s() - t_open) * 1000).c_str()));
 
+    o.cfg.sampling = model_sampling(*gguf, o.cfg.sampling);
+    if (temperature) o.cfg.sampling.temperature = *temperature;
+    if (top_k) o.cfg.sampling.top_k = int(*top_k);
+    if (top_p) o.cfg.sampling.top_p = *top_p;
+    if (min_p) o.cfg.sampling.min_p = *min_p;
+    if (o.cfg.log && o.cfg.verbose >= 1)
+        vlog::line("boot", vlog::fmt("sampling defaults: temperature %g  top_k %d  top_p %g  min_p %g", o.cfg.sampling.temperature, o.cfg.sampling.top_k,
+                                     o.cfg.sampling.top_p, o.cfg.sampling.min_p));
+
     Service service(*backend, tokenizer, *renderer, o.cfg);
     auto server = http::Server::listen(o.host, o.port, &err);
     if (!server) {
@@ -1751,7 +2349,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
     std::printf("%s: %s ctx %d%s%s, listening on http://%s:%d\n", spec.prog, o.name.c_str(), o.ctx, what.empty() ? "" : ", ", what.c_str(),
                 o.host.c_str(), server->port());
     std::fflush(stdout);
-    server->run([&](const http::Request& rq, http::Conn& c) { service.handle(rq, c); }, g_stop);
+    service.serve(*server, g_stop);
     std::fprintf(stderr, "%s: stopped\n", spec.prog);
     return 0;
 }

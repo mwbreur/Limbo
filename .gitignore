@@ -7,3 +7,4 @@ bench/corpus/long.txt
 *.o
 *.so
 __pycache__/
+scripts/readme_claims.py

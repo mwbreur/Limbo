@@ -123,10 +123,9 @@ __global__ void gdn_coef_rows_kernel(float* alpha, float* beta, int ab_stride, c
 // finishes token t (state update, o_t) also starts token t+1 (decay, skj_{t+1}), the two chains running side by
 // side. A token costs one chain latency instead of two. The decay, gate and sigmoid of a token are computed one
 // token ahead, off the critical path; k and q live in shared memory rings, one barrier per token.
-__global__ void __launch_bounds__(128) gdn_scan_rows_kernel(float* S, const float* qk, int qk_stride, const float* v,
-                                                            int v_stride, const float* alpha, const float* beta,
-                                                            int ab_stride, float* o, int o_stride, int T, int n_k_head,
-                                                            int hd, int dt_rank, float scale, bool write_back, float* S_out) {
+__device__ __forceinline__ void gdn_scan_body(float* S, const float* qk, int qk_stride, const float* v, int v_stride, const float* alpha,
+                                               const float* beta, int ab_stride, float* o, int o_stride, int T, int n_k_head, int hd,
+                                               int dt_rank, float scale, bool write_back, float* S_out) {
     __shared__ __align__(16) float ks[3][128], qs[2][128];
     const int h = blockIdx.x, j = threadIdx.x;
     const int kh = h % n_k_head;
@@ -212,6 +211,45 @@ __global__ void __launch_bounds__(128) gdn_scan_rows_kernel(float* S, const floa
     if (!dst) return;
 #pragma unroll
     for (int i = 0; i < 128; ++i) dst[i * hd + j] = st[i];
+}
+
+__global__ void __launch_bounds__(128) gdn_scan_rows_kernel(float* S, const float* qk, int qk_stride, const float* v,
+                                                            int v_stride, const float* alpha, const float* beta,
+                                                            int ab_stride, float* o, int o_stride, int T, int n_k_head,
+                                                            int hd, int dt_rank, float scale, bool write_back, float* S_out) {
+    gdn_scan_body(S, qk, qk_stride, v, v_stride, alpha, beta, ab_stride, o, o_stride, T, n_k_head, hd, dt_rank, scale, write_back, S_out);
+}
+
+// one block per (value head, run): every run's recurrence beside the others'
+__global__ void __launch_bounds__(128) gdn_scan_runs_kernel(const ops::RunState* __restrict__ runs, const float* qk, int qk_stride,
+                                                            const float* v, int v_stride, const float* alpha, const float* beta,
+                                                            int ab_stride, float* o, int o_stride, int n_k_head, int hd, int dt_rank,
+                                                            float scale) {
+    const ops::RunState u = runs[blockIdx.y];
+    const int64_t r = u.r0;
+    gdn_scan_body(u.S, qk + r * qk_stride, qk_stride, v + r * v_stride, v_stride, alpha + r * ab_stride, beta + r * ab_stride, ab_stride,
+                  o + r * o_stride, o_stride, u.n, n_k_head, hd, dt_rank, scale, u.wb != 0, nullptr);
+}
+
+// conv_silu_rows_kernel's sums for each run's rows from that run's history, then the history moved past them (wb)
+__global__ void conv_silu_runs_kernel(const ops::RunState* __restrict__ runs, const float* qkv, const float* w, float* out, int width) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= width) return;
+    const ops::RunState u = runs[blockIdx.y];
+    const int64_t r0 = u.r0;
+    float h0 = u.hist[ch], h1 = u.hist[width + ch], h2 = u.hist[2 * static_cast<int64_t>(width) + ch];
+    const float* wc = w + static_cast<int64_t>(ch) * 4;
+    for (int t = 0; t < u.n; ++t) {
+        const float x = qkv[(r0 + t) * width + ch];
+        float acc = 0.f;
+        acc += wc[0] * h0;
+        acc += wc[1] * h1;
+        acc += wc[2] * h2;
+        acc += wc[3] * x;
+        out[(r0 + t) * width + ch] = silu_f(acc);
+        h0 = h1, h1 = h2, h2 = x;
+    }
+    if (u.wb) u.hist[ch] = h0, u.hist[width + ch] = h1, u.hist[2 * static_cast<int64_t>(width) + ch] = h2;
 }
 
 // cos/sin of the NEOX partial RoPE for positions pos0 .. pos0+T-1: theta in double, rounded to float, exactly as
@@ -703,6 +741,20 @@ void gdn_scan_rows(float* S, const float* qk, int qk_stride, const float* v, int
                    int dt_rank, float scale, cudaStream_t s, bool write_back, float* S_out) {
     gdn_scan_rows_kernel<<<n_v_head, hd, 0, s>>>(S, qk, qk_stride, v, v_stride, alpha, beta, ab_stride, o, o_stride, T,
                                                  n_k_head, hd, dt_rank, scale, write_back, S_out);
+}
+
+void conv_silu_runs(const RunState* runs, int n_runs, const float* qkv, const float* w, float* out, int width, cudaStream_t s) {
+    if (n_runs > 0)
+        conv_silu_runs_kernel<<<dim3(static_cast<unsigned>((width + 255) / 256), static_cast<unsigned>(n_runs)), 256, 0, s>>>(runs, qkv, w,
+                                                                                                                              out, width);
+}
+
+void gdn_scan_runs(const RunState* runs, int n_runs, const float* qk, int qk_stride, const float* v, int v_stride, const float* alpha,
+                   const float* beta, int ab_stride, float* o, int o_stride, int n_v_head, int n_k_head, int hd, int dt_rank,
+                   float scale, cudaStream_t s) {
+    if (n_runs > 0)
+        gdn_scan_runs_kernel<<<dim3(static_cast<unsigned>(n_v_head), static_cast<unsigned>(n_runs)), hd, 0, s>>>(
+            runs, qk, qk_stride, v, v_stride, alpha, beta, ab_stride, o, o_stride, n_k_head, hd, dt_rank, scale);
 }
 
 void rope_table(float* cs, int pos0, int T, double rope_base, int rope_dim, cudaStream_t s) {

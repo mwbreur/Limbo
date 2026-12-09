@@ -107,6 +107,17 @@ void gdn_scan_rows(float* S, const float* qk, int qk_stride, const float* v, int
                    const float* beta, int ab_stride, float* o, int o_stride, int T, int n_v_head, int n_k_head, int hd,
                    int dt_rank, float scale, cudaStream_t s, bool write_back = true, float* S_out = nullptr);
 
+// Rows of several conversations in one launch: run k is rows r0 .. r0 + n - 1 with its own state S and conv history; wb: both
+// move past the run. `runs` is device memory.
+struct RunState {
+    float *S = nullptr, *hist = nullptr;
+    int r0 = 0, n = 0, wb = 0, pad = 0;
+};
+void conv_silu_runs(const RunState* runs, int n_runs, const float* qkv, const float* w, float* out, int width, cudaStream_t s);
+void gdn_scan_runs(const RunState* runs, int n_runs, const float* qk, int qk_stride, const float* v, int v_stride, const float* alpha,
+                   const float* beta, int ab_stride, float* o, int o_stride, int n_v_head, int n_k_head, int hd, int dt_rank,
+                   float scale, cudaStream_t s);
+
 // KV cache layout (decode and prefill alike): K is [pos][kv head][hd] f16; V is stored transposed,
 // [kv head][hd][vpitch] f16 with vpitch = n_ctx rounded up to 64, so a thread that owns one value dimension
 // reads consecutive positions and the tensor-core kernel loads four positions of one dimension in one 8-byte load.

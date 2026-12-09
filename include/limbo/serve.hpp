@@ -29,6 +29,11 @@
 // or the header (Config::session_header, X-Limbo-Session): a number is a slot, any other value is a label bound to the slot its
 // first request was routed to. Which slot served a request is in timings.slot.
 //
+// Concurrency (Service::serve): one request per slot, all on one thread, no lock. Each is a coroutine that hands the thread back
+// before every piece of its prompt and at every decode step; the steps that are waiting go to Backend::forward_batch together,
+// long prompts take at most half the time while answers are decoding, and speculation runs while only one request decodes. A request with no free slot, or no
+// pool room while others run, waits in arrival order; idle slots give up their caches before anything waits or is refused.
+//
 // Prefix sharing: before a slot reads a prompt, the server looks at the other slots' tapes. A slot whose tape shares a prefix with the
 // prompt lends it up to its newest checkpoint at or before the common prefix, or, when its whole tape is a prefix of the prompt, up to
 // its tape's end (a snapshot of its live state is taken there): the borrowing slot points its page table at the lender's pages
@@ -36,7 +41,9 @@
 // both ways: the sidekick reads the main's prefix, and the main adopts what the sidekick has read ahead.
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -49,6 +56,10 @@
 #include "limbo/step.hpp"
 #include "limbo/tok.hpp"
 #include "limbo/vlog.hpp"
+
+namespace limbo::gguf {
+class File;
+}
 
 namespace limbo::serve {
 
@@ -82,6 +93,9 @@ struct Backend {
     // Said once before the prompt is read: it ends at position `end` (the last token, which runs the head, included). A backend whose
     // drafter reads only the last positions of a prompt may skip the earlier ones; the default ignores it.
     virtual void prompt_end(int) {}
+    // Said with it: the prompt's tokens, all of them, of which those from `from` on are about to be read. A backend may fetch ahead of
+    // the passes what depends on the tokens alone; the default ignores it.
+    virtual void prompt_ahead(const int32_t*, int /*n*/, int /*from*/) {}
     // Returns when every pass queued so far has run. A backend that queues work returns from prefill() before it is done; the server
     // waits for a prime's piece (default: nothing queued) so that stopping after a piece means the device is idle at the tape's end.
     virtual void sync() {}
@@ -147,6 +161,28 @@ struct Backend {
         std::function<int32_t(const float* logits, int32_t draft, bool* kept)> row;
         std::function<bool(int32_t)> stop;
     };
+    // ---- batched decode ----
+    // One token of each of several slots in one call. batch_max(): how many rows a pass takes together (1: none; the default
+    // forward_batch then runs them one after another, for any n). False: no row's result is to be used. The live slot afterwards
+    // is unspecified among the rows'.
+    // A row with a pick and room >= 2 may be guessed ahead with the pass's spare rows: the backend then returns its tokens in
+    // next[0..n) as decode_spec returns them (n >= 1) and leaves greedy / logits alone. n == 0: no guess, the row is as any other.
+    // The caller has reserved the slot's pages for room positions past pos.
+    struct Row {
+        int slot = 0;
+        int32_t token = 0;
+        int pos = 0;
+        bool want_logits = false;       // else the greedy token alone
+        int32_t greedy = -1;            // out, without want_logits
+        const float* logits = nullptr;  // out, with want_logits: valid until the next call
+        const SpecPick* pick = nullptr;
+        int room = 1;                   // tokens this call may return at most (8 at most)
+        int n = 0;                      // out
+        int32_t next[8] = {};           // out
+    };
+    virtual int batch_max() const { return 1; }
+    virtual bool forward_batch(Row* rows, int n);
+
     virtual bool spec_ready() const { return false; }
     virtual int decode_spec(int32_t fed, int pos, int max_out, const SpecPick& pick, int32_t* out);
     virtual std::string spec_stats() const { return {}; }  // for the request log line
@@ -164,6 +200,9 @@ struct Backend {
         std::string note;
     };
     virtual std::vector<MemUse> memory_report() const { return {}; }
+
+protected:
+    std::vector<float> batch_store_;  // forward_batch's logits, a row after another
 };
 
 // The CPU reference forward pass as a Backend. Borrows the Ref, or owns it (the second constructor).
@@ -212,6 +251,9 @@ private:
     uint64_t next();
     double uniform();  // [0, 1)
     std::vector<int32_t> idx_;
+    std::vector<double> part_;  // vocab::mass of the row being sampled, by block
+    // The id where the running softmax weight passes u, `skip` (of weight wskip) left out.
+    int32_t draw(const float* logits, int n, float lmax, double u, int skip, double wskip, int32_t fallback);
     // top_k / top_p / min_p: idx_[0..kept) the ids that stay, in the order of their logits; *total their weight (each
     // exp((logit - lmax) / temperature)). Returns kept.
     size_t kept_set(const float* lg, int n, float lmax, double* total);
@@ -221,7 +263,7 @@ struct Config {
     std::string model_id = "limbo";
     std::string model_path;         // loaded file basename (for /props model_path, carrying the quant)
     int default_max_tokens = 0;     // when the request names none (0: until the context is full, as llama-server); clamped to it
-    SamplerParams sampling;         // defaults for fields a request leaves out (OpenAI's)
+    SamplerParams sampling;         // defaults for fields a request leaves out (run_main: flags, else the model file's, else OpenAI's)
     bool log = true;                // one line per request on stderr
     bool log_prompts = false;       // also the rendered prompt
     int verbose = 0;                // 1 (-v): start-up block, per-request header, prompt pieces, decode summary, slot events; 2 (-vv): + every speculation cycle and yield
@@ -239,6 +281,8 @@ struct Config {
     // reasoning_content gets the thinking this server generated for it. The history then reads as the model wrote it -- its
     // own reasoning kept, and the prompt equal to the slot's tape, so the turn is read from the cache instead of again.
     bool preserve_thinking = true;
+    std::size_t max_queued_requests = 64;        // complete chat requests waiting for an inference slot
+    std::size_t max_pending_body_bytes = 256u << 20;  // request bodies retained by active and queued jobs
 };
 
 // What the server has done, for tests and the log. Written by the serving thread, readable anywhere.
@@ -265,7 +309,11 @@ struct ChatRequest {
     bool include_usage = false;
     bool cache_prompt = true;  // llama-server's field: false reads the whole prompt from a reset backend
     int id_slot = -1;          // llama-server's field: the slot to run in (-1: routed by prefix)
+    int band = 0;              // phase A: a sticky slot home. Requests of the same band keep choosing the same slot, so
+                               // their prefix reuse survives interleaved requests from other bands (0: unclaimed)
     int max_tokens = 0;       // 0 = the server default
+    int logprobs = 0;           // the top few alternatives of each generated token to report (0: off). Both the request body's
+                                // "logprobs" and "top_logprobs" (when present) feed this; the larger wins.
     SamplerParams sampling;
     std::vector<std::string> stop;
     std::string model;
@@ -277,12 +325,19 @@ struct Prompt {
     bool opens_think = false;  // the model starts inside a think block
 };
 
+struct Job;   // one chat request from its arrival to its answer (serve.cpp)
+struct Task;  // the coroutine that answers it (serve.cpp)
+
 class Service {
 public:
     Service(Backend& backend, const tok::Tokenizer& tok, const chat::Renderer& tpl, Config cfg);
+    ~Service();
 
-    // The http handler: routes the three endpoints.
+    // The http handler: routes the three endpoints. A chat request runs to its end before this returns.
     void handle(const http::Request& rq, http::Conn& conn);
+    // Serves the listener until `stop`: chat requests run side by side, one per slot, on this thread; their decode
+    // steps go to the backend together (Backend::forward_batch). A request with no free slot or pool room waits.
+    void serve(http::Server& server, const std::atomic<bool>& stop);
 
     // The two steps that turn a request body into a prompt, public so a test can compute what a
     // request will feed the backend.
@@ -311,6 +366,17 @@ private:
     jinja::Value with_thinking(const jinja::Value& messages) const;
 
     void chat_completions(const http::Request& rq, http::Conn& conn);
+    // A request in three parts: read it and build its prompt (null: answered with an error), give it a slot and the
+    // pages for its prompt, then run it, suspending before every piece of the prompt and at every decode step.
+    std::unique_ptr<Job> prepare(const http::Request& rq, http::Conn& conn);
+    enum class Admit : uint8_t { Started, SlotBusy, NoRoom, Refused };
+    Admit admit(Job& j);
+    Task run(Job& j);
+    void tick();                          // serve(): admit, one reading turn, one batched decode step, reap
+    void resume(Job& j);
+    void decode_step(Job* const* jobs, int n);
+    bool grow(Job& j, int positions);     // the slot's pages cover `positions` (idle slots' caches are given up for them)
+    bool evict_idle(int keep);            // drops the least recently used idle slot's cache; false: none holds anything
     void reply_error(http::Conn& conn, int status, const std::string& msg, const char* type = "invalid_request_error");
     bool is_eog(int32_t t) const;
     bool authorized(const http::Request& rq) const;  // true when no key is configured or the bearer token is one of them
@@ -330,6 +396,8 @@ private:
         std::vector<int32_t> tape;  // the tokens the slot has consumed since its last reset
         std::vector<Ckpt> ck;
         uint64_t used = 0;          // use_clock_ at its last request (0: never)
+        int band = 0;               // the band this slot is home to (0: unclaimed)
+        bool running = false;       // a request is in it
     };
     // What a slot can reuse of a prompt: `cont` when the prompt extends the whole tape (keep = tape size), else
     // `ck`, the newest checkpoint at or before the divergence (keep = its position), else nothing.
@@ -340,11 +408,14 @@ private:
     };
     Reuse plan_reuse(const Slot& h, const std::vector<int32_t>& toks) const;
     int route(const http::Request& rq, const std::vector<int32_t>& toks, size_t opening, int id_slot, const char** how);
+    // The steady router (phase A): route(), plus a sticky band home -- a request that names a band prefers the slot
+    // already home to that band when it can reuse anything beyond the opening, and claims the chosen slot when it runs.
+    int route_admit(const http::Request& rq, const std::vector<int32_t>& toks, size_t opening, int id_slot, const char** how, int band);
     int acquire_snap(Slot& s, Kind kind);
     void release_ckpts(Slot& s, int above_pos);  // gives back every checkpoint with pos > above_pos (-1: all)
     void take_ckpt(Slot& s, size_t pos, Kind kind);
     // A prime (max_tokens 1) that stops reading because another request waits: the slot keeps its tape, the client gets a 503 to retry.
-    void preempt(const http::Request& rq, http::Conn& conn, const Slot& s, int n_prompt, int cached, double t_start);
+    void preempt(Job& j);
     // Prefix sharing between slots (see the top of this file). `from`: the lender (-1: none), `pos`: how many positions it lends,
     // `ck`: the checkpoint it lends at, or null when it must first snapshot its live state at its tape's end.
     struct Lend {
@@ -374,11 +445,17 @@ private:
     int vl_ = 0;                     // verbosity (Config::verbose, 0 when the log is off)
     long rid_ = 0;                   // the request being served (its number in the log; 0: none)
     int cur_ = 0;                    // the slot the backend has selected
-    int busy_ = -1;                  // the slot a request is running in (GET /slots answers while it runs)
+    bool concurrent_ = false;        // serve() runs the requests; false: handle() runs one to its end
+    std::deque<std::unique_ptr<Job>> queue_;  // waiting for a slot or for pool room, in arrival order
+    std::vector<std::unique_ptr<Job>> jobs_;  // running
+    size_t turn_next_ = 0;           // round robin over the jobs that are reading
+    uint64_t freed_ = 0;             // slots given back so far
+    double owed_ = 0;                // seconds of decoding due before the next piece of a long prompt
     int n_snaps_ = 0;                // checkpoint (snapshot) slots the backend gave
     uint64_t use_clock_ = 0;
     std::vector<int> free_snaps_;
     int32_t boundary_tok_ = -1;      // <|im_start|>; none: no checkpoints
+    std::vector<int32_t> system_toks_;  // "system": after a boundary, the message is a system message
     uint64_t stamp_ = 0;
     std::vector<int32_t> eog_;
     Stats stats_;
@@ -430,5 +507,9 @@ struct MainSpec {
 // SIGTERM. Returns the process exit status: 0 clean stop, 2 usage, 1 any load failure the backend does not
 // name itself.
 int run_main(int argc, char** argv, const MainSpec& spec);
+
+// `s` with the sampling defaults the model file declares (general.sampling.temp, top_k, top_p, min_p: llama-server applies
+// them) laid over it. A value out of range is ignored.
+SamplerParams model_sampling(const gguf::File& g, SamplerParams s);
 
 }  // namespace limbo::serve

@@ -1212,6 +1212,7 @@ struct FragScratch {
     float* xsum = nullptr;  // [16][kFragMaxIn / 16]: the formats with a minimum
     float* part = nullptr;  // [kFragPart]
     float* h = nullptr;     // [kFragMaxIn]: gemv_swiglu's silu(g) * u
+    bool wide = false;      // only matrices of >= 4096 inputs or outputs
 };
 
 // 16-row tiles, one stage buffer, 4 warps of 32 weight rows (the fastest of the four forms measured)
@@ -1224,13 +1225,14 @@ std::vector<FragScratch> g_frag;
 
 }  // namespace
 
-bool frag_reserve(cudaStream_t s, std::string* err) {
+bool frag_reserve(cudaStream_t s, std::string* err, bool wide_only) {
     if (g_frag_on <= 0) return true;
     std::lock_guard<std::mutex> lk(g_frag_mu);
     for (const FragScratch& f : g_frag)
         if (f.s == s) return true;
     FragScratch f;
     f.s = s;
+    f.wide = wide_only;
     if (cudaMalloc(&f.xq, size_t(3) * kFragMaxCols * kFragMaxIn) != cudaSuccess ||
         cudaMalloc(&f.xs, size_t(kFragMaxCols) * (kFragMaxIn / 32) * 4) != cudaSuccess ||
         cudaMalloc(&f.xsum, size_t(kFragMaxCols) * (kFragMaxIn / 16) * 4) != cudaSuccess || cudaMalloc(&f.part, kFragPart * 4) != cudaSuccess ||
@@ -1263,7 +1265,7 @@ void frag_release(cudaStream_t s) {
 }
 
 namespace {
-bool frag_scratch(uint32_t type, int n_in, cudaStream_t s, FragScratch* out) {
+bool frag_scratch(uint32_t type, int n_in, int n_out, cudaStream_t s, FragScratch* out) {
     // n_in <= 0 is not a shape the window has: frag_cols derives its slice count from n_in / 256 and that count is a
     // divisor, and a zero length would also launch a zero-sized grid. Every caller in gemv.cu checks its operands
     // before it gets here; this is the second lock, so the fragment path can never be the one that divides by zero.
@@ -1272,6 +1274,7 @@ bool frag_scratch(uint32_t type, int n_in, cudaStream_t s, FragScratch* out) {
     std::lock_guard<std::mutex> lk(g_frag_mu);
     for (const FragScratch& e : g_frag)   // (the legacy default stream is a null handle: found or not is its own answer)
         if (e.s == s) {
+            if (e.wide && n_in < 4096 && n_out < 4096) return false;   // by shape alone: a row has the same bits at any width
             if (out) *out = e;
             return true;
         }
@@ -1279,12 +1282,12 @@ bool frag_scratch(uint32_t type, int n_in, cudaStream_t s, FragScratch* out) {
 }
 }  // namespace
 
-bool frag_takes(uint32_t type, int n_in, cudaStream_t s) { return frag_scratch(type, n_in, s, nullptr); }
+bool frag_takes(uint32_t type, int n_in, int n_out, cudaStream_t s) { return frag_scratch(type, n_in, n_out, s, nullptr); }
 
 bool frag_swiglu(uint32_t type, const void* W, const float* g, const float* u, float* y, int n_out, int n_in, bool accumulate,
                  cudaStream_t s) {
     FragScratch f;
-    if (n_out <= 0 || !frag_scratch(type, n_in, s, &f)) return false;
+    if (n_out <= 0 || !frag_scratch(type, n_in, n_out, s, &f)) return false;
     ops::swiglu(g, u, f.h, n_in, s);   // the T-row pass's own h kernel
     return frag_cols(type, W, f.h, n_in, y, n_out, n_out, n_in, 1, accumulate, s);
 }
@@ -1293,7 +1296,7 @@ bool frag_cols(uint32_t type, const void* W, const float* x, int x_stride, float
                bool accumulate, cudaStream_t s) {
     if (C < 1 || C > kFragMaxCols || n_out <= 0 || n_in <= 0) return false;
     FragScratch f;
-    if (!frag_scratch(type, n_in, s, &f)) return false;
+    if (!frag_scratch(type, n_in, n_out, s, &f)) return false;
     const int nt = g_frag_nt;
     Args a = base_args(type, W, f.xq, f.xs, C, n_in, y, y_stride, n_out);
     a.T = C;

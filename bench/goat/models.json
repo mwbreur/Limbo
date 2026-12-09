@@ -46,6 +46,14 @@
       "quality_n": 30,
       "models": [
         {
+          "id": "qwen3.6-35b-iq3xxs",
+          "title": "Qwen3.6-35B-A3B UD-IQ3_XXS",
+          "path": "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf",
+          "arms": [
+            {"id": "auto", "flags": [], "stages": ["speed", "load", "cache", "quality", "inception", "undertow"]}
+          ]
+        },
+        {
           "id": "qwen3.8-27b-moe-iq3xxs",
           "title": "Qwen3.8-27B-MoE IQ3_XXS",
           "path": "~/models/qwen3.8-27b-moe/Qwen3.8-27B-MoE-IQ3_XXS-mac16.gguf",
@@ -64,6 +72,15 @@
       "quality_n": 30,
       "models": [
         {
+          "id": "qwen4-35b-q6kxl",
+          "title": "Qwen4-35B-A3B UD-Q6_K_XL",
+          "path": "hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+          "boot_timeout": 900,
+          "arms": [
+            {"id": "auto", "flags": [], "stages": ["speed", "load", "cache", "quality", "inception", "undertow", "experts"]}
+          ]
+        },
+        {
           "id": "qwen4-35b-iq1s",
           "title": "Qwen4-35B-A3B UD-IQ1_S",
           "path": "/run/media/$USER/store/models/qwen4-35b-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
@@ -76,10 +93,10 @@
         {
           "id": "qwen3.8-flash-next-iq1m",
           "title": "Qwen3.8-Flash-Next GSQ-RCO IQ1_M",
-          "path": "/run/media/$USER/store/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
+          "path": "hf:ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
           "boot_timeout": 1500,
           "arms": [
-            {"id": "auto", "flags": [], "stages": ["speed", "cache", "quality", "inception", "experts"]},
+            {"id": "auto", "flags": [], "stages": ["speed", "cache", "quality", "inception", "undertow", "experts"]},
             {"id": "plain", "flags": ["--spec", "off"], "stages": ["speed"]}
           ]
         }

@@ -60,9 +60,10 @@ public:
     // Copies the main-block tensors to VRAM. Refuses (nullptr, *err) when cudaMemGetInfo shows less than
     // min_free_bytes free at the start: the card is shared with the operator's desktop and its engine.
     // kv: the format of the K/V pool (set_kv_format(f, 0) and set_pool change it later, while the state is empty); pool_pages: its
-    // size in 256-position pages (0: enough for n_ctx positions).
+    // size in 256-position pages (0: enough for n_ctx positions). slots: how many the caller will make (set_slots): the batched
+    // step's workspace is sized for them, and a model that fills the card with experts leaves their state's room free.
     static std::unique_ptr<Gpu> open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err,
-                                     KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true);
+                                     KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true, int slots = 1);
     ~Gpu();
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
@@ -134,6 +135,12 @@ public:
     bool q4e_read_logits_rows(float* out, int T);
     // The greedy token of each of the T rows of the last q4e_step_rows (lowest index on a tie). Synchronises.
     bool q4e_argmax_rows(int32_t* out, int T);
+    // Test hook: every resident expert (VRAM, then the RAM tier) read back and compared with the file's bytes, and the
+    // residency tables with each other. Synchronises.
+    struct ExpertAudit {
+        int vram = 0, vram_bad = 0, ram = 0, ram_bad = 0, table_bad = 0;
+    };
+    ExpertAudit q4e_expert_audit();
     // True for a qwen4exp model: its step, its window and its MoE are a pass of their own, so the dispatch has to
     // know which window it is holding before it drafts anything.
     bool is_q4e() const;
@@ -162,6 +169,7 @@ public:
     // hidden state must have been a step_rows of at least T rows) or, with h_from_mtp (T = 1), the block's own output of the
     // previous mtp_rows call (chained drafts). The block's K/V for those positions are written. Not synchronised.
     bool mtp_rows(const int32_t* tokens, int T, int q0, bool h_from_mtp);
+    bool mtp_rows_from(const int32_t* tokens, int T, int q0, int h_row);  // over rows h_row.. of the last batched pass
     // qwen4exp: the block's K/V for n cells from q0, from rows first_row.. of the last window's (or plain row's) final residuals and
     // the token after each; no draft. q4e_rows_end: the position after the last row those residuals hold; q4e_rows_last: their rows.
     bool mtp_front(const int32_t* next_tokens, int n, int first_row, int q0);
@@ -211,6 +219,9 @@ public:
     bool set_prefill(int planes, int chunk);
     int prefill_planes() const;
     int prefill_chunk() const;
+    // The prompt tokens[0..n), those from `from` on about to be read: what the passes will want that depends on tokens alone
+    // (qwen4exp's per-layer embedding rows, off the drive) is fetched on host threads ahead of them.
+    void prompt_ahead(const int32_t* tokens, int n, int from);
     // Whether the batched pass runs its independent work (delta-net alpha/beta/z, the shared expert) on the second
     // stream beside the critical path (default on). Off: one stream, the order of kernels is the same.
     void set_prefill_streams(bool on);
@@ -287,6 +298,23 @@ public:
     // restore() and the page calls below act on the current slot; the graphs are captured per slot. All slots share the pool.
     int set_slots(int want, uint64_t keep_free_bytes = 0);
     int slots() const;
+    // One token of each of n different slots in one pass: row i reads tokens[i] at pos[i] of slot seq[i], whose pages it already
+    // holds or can take, and its state advances. The rows' greedy tokens and logits are then batch_argmax / batch_logits. False:
+    // nothing is promised about the slots named. batch_max(): the rows a pass takes (1: no batched pass; qwen35 and qwen35moe
+    // have it once set_slots made more than one). The live slot afterwards is unspecified among those named.
+    int batch_max() const;
+    bool step_batch(const int* seq, const int32_t* tokens, const int* pos, int n);
+    // The same pass with a run of rows per slot (runs_ok(): qwen35, qwen35moe): rows[k] consecutive tokens of slot seq[k] from
+    // pos[k], the tokens in run order, batch_max() rows in all at most. A run of one row advances its slot. A longer one is a
+    // window to check: its K/V is written, its recurrent state not before commit_runs takes its first keep[k] rows (1..rows[k]).
+    // batch_argmax / batch_logits count rows across the runs. Every step_runs that returned true is followed by commit_runs.
+    int runs_max() const;   // rows a pass may take when some are guesses
+    bool runs_ok() const;
+    bool step_runs(const int* seq, const int32_t* tokens, const int* pos, const int* rows, int n_runs);
+    bool commit_runs(const int* keep);
+    bool batch_argmax(int32_t* out, int n);
+    bool batch_logits(int row, float* out);  // n_vocab() floats
+
     bool select_slot(int slot);  // false when it does not exist
     int slot() const;
     uint64_t slot_bytes() const;        // device bytes of one extra slot: its recurrent state (its K/V is the pool's)
@@ -314,6 +342,7 @@ public:
     int page_refs(int page) const;
 
 private:
+    bool q4e_warm();   // launches every decode kernel once, at open: a first launch blocks while a doorbell wait spins
     Gpu();
     struct Impl;
     std::unique_ptr<Impl> p_;

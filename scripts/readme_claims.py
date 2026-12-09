@@ -131,7 +131,7 @@ CLAIMS = [
     (r"\| `--vram-reserve-mib M` \| `256` \|", "include/limbo/serve.hpp", r"int vram_reserve_mib = 256;"),
     (r"auto is 65536 on the GPU", "include/limbo/serve.hpp", r"the GPU entry 65536"),
     (r"4096 on the CPU", "include/limbo/serve.hpp", r"the CPU entry 4096"),
-    (r"\| `--slots N` \| `1` \|", "include/limbo/serve.hpp", r"int slots = 1;"),
+    (r"\| `--slots N` \(`-np`, `--parallel`\) \| `1` \|", "include/limbo/serve.hpp", r"int slots = 1;"),
     (r"\| `--checkpoints N` \| `8` \|", "include/limbo/serve.hpp", r"int checkpoints = 8;"),
     (r"\| `--threads N` \| `6` \|", "include/limbo/serve.hpp", r"int threads = 6;"),
     # the machine table

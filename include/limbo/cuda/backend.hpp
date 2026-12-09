@@ -91,6 +91,9 @@ public:
         return n;
     }
     int slots() const override { return gpu_->slots(); }
+    int batch_max() const override { return gpu_->batch_max(); }
+    bool forward_batch(Row* rows, int n) override;
+    bool batch_pass(Row* rows, int m, float* store);  // one pass of forward_batch
     bool select_slot(int h) override {
         spec_.live = false;
         const bool ok = gpu_->select_slot(h);
@@ -136,6 +139,7 @@ public:
     bool spec_ready() const override { return spec_.on; }
     int decode_spec(int32_t fed, int pos, int max_out, const SpecPick& pick, int32_t* out) override;
     void prompt_end(int end) override { if (spec_.dflash) gpu_->df_prefill_from(end - 2048 - 16); }
+    void prompt_ahead(const int32_t* tokens, int n, int from) override { gpu_->prompt_ahead(tokens, n, from); }
     std::string spec_stats() const override;
 
     // The verbose log (serve.hpp): -vv adds a line per speculation cycle; the start-up block lists what open() decided and measured.
@@ -209,12 +213,24 @@ private:
         double t_df = 0;
         double s_dfw = 1;
         int since_probe_df = 0;
+        double batch_rate = 0;     // tokens a batched pass has been giving, per the cost of a pass of one row: an EMA
         long df_cycles = 0, df_drafted = 0, df_accepted = 0;
+        int since_probe_bm = 0;    // batched passes since the block last drafted
         long runs = 0, cycles = 0, drafted = 0, accepted = 0, tokens = 0, plain = 0;  // since the last spec_stats()
     };
     mutable Spec spec_;
+    // The block's guesses for a slot's next batched row, made right after the pass that read the one before.
+    struct BlockSlot {
+        int next_pos = -1, base = 0, n = 0;
+        int32_t c = -1;       // the token those guesses follow
+        int32_t tok[7] = {};
+    };
+    std::vector<BlockSlot> block_;
+    bool block_draft(Row* rows, int m, const int32_t* tok, const int* len, const int* keep, const bool* skip, int share, double beta);
     std::vector<float> rows_logits_;  // a sampling pick's rows (read_logits_rows: T x n_vocab)
     void spec_calibrate();
+    double df_acc(int j, float conf) const;                  // what draft j of the drafter is worth at its confidence
+    void df_learn(int k, int got, const float* conf);        // k of its drafts were checked, the first `got` kept
     std::string acc_note(int from, int to) const;  // "0.81/0.62/0.40": the acceptance EMAs of draft positions from..to
     bool load_mtp();
     std::string draft_dir_;  // the DFlash2 checkpoint
@@ -225,7 +241,7 @@ private:
     uint64_t reserve_ = 384ull << 20;
     ngram::Slots ng_;  // one index per slot: the slot's whole tape (every token it has read)
     int ng_n_ = kDefaultNgramN;
-    static uint64_t rows_bytes_estimate(const model::Model& m, int n_ctx);
+    static uint64_t rows_bytes_estimate(const model::Model& m, int n_ctx, bool batched);
 };
 
 // limbo::cuda::InkGpu as a serve::Backend (`limbo_serve_gpu` on an inkling2_loop file).

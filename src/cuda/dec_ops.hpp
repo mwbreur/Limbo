@@ -16,6 +16,7 @@
 namespace limbo::cuda::dec {
 
 constexpr int kMaxRows = 8;       // the widest verify window
+constexpr int kPassMax = 16;      // the widest batched pass: rows of several conversations, each run <= kMaxRows
 constexpr int kAttnChunk = 256;   // positions per flash-decode chunk (a chunk boundary is a fixed absolute position)
 
 // Paged K/V (docs/paged-kv.md): every attention entry below takes `pt`, the page table of the sequence (int32 per 256-position chunk,

@@ -203,24 +203,24 @@ bool Gpu::Impl::ensure_q4e_pf() {
     if (qpf.failed) return false;
     const Cfg& cc = c;
     const Q4e& qq = q;
-    const size_t P = kQ4ePfMax, B = kQ4eMb, e = size_t(cc.n_embd), hc = size_t(qq.hc), pitch = hc * e;
+    const size_t P = kQ4ePfMax, B = kQ4eMb, F = kQ4eFfn, e = size_t(cc.n_embd), hc = size_t(qq.hc), pitch = hc * e;
     const size_t qw = size_t(cc.n_head) * cc.hd, kvw = size_t(cc.n_head_kv) * cc.hd;
     const size_t vn = size_t(cc.n_v_head) * cc.gdn_head, qn = size_t(cc.n_k_head) * cc.gdn_head;
-    const size_t nu = size_t(cc.n_used), pairs = B * nu, nff = size_t(cc.n_ff_exp), ns = size_t(cc.n_ff_shexp);
+    const size_t nu = size_t(cc.n_used), pairs = F * nu, nff = size_t(cc.n_ff_exp), ns = size_t(cc.n_ff_shexp);
     const size_t ew = size_t(qq.n_heads) * size_t(qq.np);
     auto f = [&](size_t n) { return dalloc<float>(n); };
     qpf.st = f(P * pitch);
     qpf.posv = dalloc<int32_t>(P);
     qpf.tok = dalloc<int32_t>(P);
-    qpf.xn = f(B * pitch);
-    qpf.lo = f(B * size_t(qq.rank));
-    qpf.gate = f(B * pitch);
-    qpf.mixed = f(B * e);
-    qpf.inj = f(B * hc);
-    qpf.out = f(B * e);
+    qpf.xn = f(F * pitch);
+    qpf.lo = f(F * size_t(qq.rank));
+    qpf.gate = f(F * pitch);
+    qpf.mixed = f(F * e);
+    qpf.inj = f(F * hc);
+    qpf.out = f(F * e);
     qpf.x = f(B * e);
     qpf.emb = f(P * ew);
-    qpf.splitk = f(size_t(kSplitK) * B * 512);
+    qpf.splitk = f(size_t(kSplitK) * F * 512);
     if (qq.idx_kpool > 0) {
         const int kp = qq.idx_kpool, n_top = std::max(1, qq.idx_top_k / kp);
         const size_t nb = size_t(n_ctx) / size_t(kp) + 1;
@@ -253,20 +253,20 @@ bool Gpu::Impl::ensure_q4e_pf() {
     qpf.o = f(B * vn);
     qpf.z = f(B * vn);
     qpf.gated = f(B * vn);
-    qpf.rlog = f(B * size_t(cc.n_expert));
+    qpf.rlog = f(F * size_t(cc.n_expert));
     qpf.wts = f(pairs);
     qpf.ids = dalloc<int32_t>(pairs);
     qpf.h = f(pairs * nff);
     qpf.dn = f(pairs * e);
-    qpf.gs = f(B * ns);
-    qpf.us = f(B * ns);
-    qpf.hs = f(B * ns);
-    qpf.shared = f(B * e);
-    qpf.sg = f(B);
+    qpf.gs = f(F * ns);
+    qpf.us = f(F * ns);
+    qpf.hs = f(F * ns);
+    qpf.shared = f(F * e);
+    qpf.sg = f(F);
     // the widest activation a quantised product reads, hc x n_embd included (the hyper-connection read of a file that
     // ships those weights quantised): the quantiser's scratch below is sized by it
     const size_t kmax = std::max({e, pitch, qw, vn, nff, ns, ew});
-    qpf.qelems = std::max(B * kmax, pairs * nff);
+    qpf.qelems = std::max(F * kmax, pairs * nff);
     qpf.xq = dalloc<int8_t>(3 * qpf.qelems);
     qpf.xs = f(qpf.qelems / 32 + 64);
     qpf.xsum = f(qpf.qelems / 16 + 64);
@@ -565,6 +565,7 @@ bool Gpu::Impl::q4e_moe_pf(int l, int T, int b) {
 void Gpu::Impl::q4e_ple_start(const int32_t* tokens, int n, int pos0, int buf) {
     Q4ePf::PleJob& j = qpf.ple_job;
     j.join();
+    q.ple_ahead.claim.store(std::max(q.ple_ahead.claim.load(std::memory_order_relaxed), pos0 + n), std::memory_order_relaxed);
     j.pos0 = pos0;
     j.n = n;
     j.buf = buf;
@@ -573,10 +574,38 @@ void Gpu::Impl::q4e_ple_start(const int32_t* tokens, int n, int pos0, int buf) {
     std::vector<int32_t> tok(tokens, tokens + n);
     auto shared = std::make_shared<std::vector<int32_t>>(std::move(tok));
     constexpr int kTh = 32;
+    q.ple_ahead.busy.fetch_add(kTh, std::memory_order_relaxed);
     for (int k = 0; k < kTh; ++k)
         j.th.emplace_back([this, shared, n, pos0, ew, k, dst]() {
             q4e_unpin_this_thread();
             for (int t = k; t < n; t += kTh) q4e_ple_rows((*shared)[size_t(t)], pos0 + t, dst + size_t(t) * ew, false);
+            q.ple_ahead.busy.fetch_sub(1, std::memory_order_relaxed);
+        });
+}
+
+// The rows of the prompt past the first piece, fetched ahead of the passes: they land in the row cache and the page cache,
+// where a piece's own reader (q4e_ple_start) finds them. The drive is what a long prompt waits for, so it should never be idle.
+void Gpu::prompt_ahead(const int32_t* tokens, int n, int from) {
+    Impl& I = *p_;
+    if (!I.q4e || !I.q.table) return;
+    Impl::Q4e::PleAhead& a = I.q.ple_ahead;
+    a.join();
+    const int start = from + Impl::kQ4ePfMax;  // the first piece's reader has those
+    if (!tokens || from < 0 || n > I.n_ctx || start >= n) return;
+    a.tok.assign(tokens, tokens + n);
+    a.claim.store(start, std::memory_order_relaxed);
+    constexpr int kTh = 16;
+    for (int k = 0; k < kTh; ++k)
+        a.th.emplace_back([&I, &a, start, n, k]() {
+            q4e_unpin_this_thread();
+            std::vector<float> row(size_t(I.q.n_heads) * size_t(I.q.np));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the first piece's reader starts first
+            for (int t = start + k; t < n && !a.stop.load(std::memory_order_relaxed); t += kTh) {
+                while (a.busy.load(std::memory_order_relaxed) > 0 && !a.stop.load(std::memory_order_relaxed))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (t < a.claim.load(std::memory_order_relaxed)) continue;
+                I.q4e_ple_rows(a.tok[size_t(t)], t, row.data(), false, a.tok.data());
+            }
         });
 }
 
@@ -631,7 +660,7 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     auto ev_at = [&](size_t i) -> cudaEvent_t { return evs[i]; };
     const size_t kSt = 0, kC = size_t(2 * nl), kSec = size_t(4 * nl);
     if (plog) {
-        evs.resize(kSec + size_t(nl) * size_t(nmb) * 6);
+        evs.resize(kSec + size_t(nl) * size_t(nmb) * 7);
         for (cudaEvent_t& v : evs) cudaEventCreate(&v);
     }
     std::vector<cudaEvent_t> fev;
@@ -644,8 +673,8 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
         fev.push_back(e2);
         (void)k;
     };
-    auto mark = [&](int l, int mb, int k) {
-        if (plog) cudaEventRecord(ev_at(kSec + (size_t(l) * size_t(nmb) + size_t(mb)) * 6 + size_t(k)), s);
+    auto mark = [&](int l, int mb, int k) {   // 0..3 around the attention half's slices, 4..6 around the FFN half's
+        if (plog) cudaEventRecord(ev_at(kSec + (size_t(l) * size_t(nmb) + size_t(mb)) * 7 + size_t(k)), s);
     };
     const auto wall0 = std::chrono::steady_clock::now();
     double ms_ple_wait = 0;
@@ -656,7 +685,6 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     for (int l = 0; l < nl; ++l) {
         Layer& y = L[size_t(l)];
         const int b = l & 1;
-        if (cudaStreamWaitEvent(s, qpf.staged[b], 0) != cudaSuccess) return false;
         if (l == ple_layer) {
             const auto tp = std::chrono::steady_clock::now();
             qpf.ple_job.join();
@@ -784,14 +812,19 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                 gk.mark(s);
             }
             ops::hc_combine_rows(st, qpf.out, qpf.inj, hc, e, T, inv_hc, s);
-
-            // the FFN half
             mark(l, mb, 3);
+        }
+        // the FFN half, once the layer's experts are in: the attention half above did not need them
+        if (cudaStreamWaitEvent(s, qpf.staged[b], 0) != cudaSuccess) return false;
+        for (int fb = 0, f0 = 0; f0 < n; ++fb, f0 += kQ4eFfn) {
+            const int T = std::min(kQ4eFfn, n - f0);
+            float* st = qpf.st + size_t(f0) * pitch;
+            mark(l, fb, 4);
             if (!q4e_hc_read_pf(y.hcf, st, T)) return false;
-            mark(l, mb, 4);
+            mark(l, fb, 5);
             if (!q4e_moe_pf(l, T, b)) return false;
             ops::hc_combine_rows(st, qpf.out, qpf.inj, hc, e, T, inv_hc, s);
-            mark(l, mb, 5);
+            mark(l, fb, 6);
         }
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l) + 1), s);
         if (cudaEventRecord(qpf.done[b], s) != cudaSuccess) return false;
@@ -813,9 +846,11 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             st_ms += a;
             cudaEventElapsedTime(&a, ev_at(kC + 2 * size_t(l)), ev_at(kC + 2 * size_t(l) + 1));
             c_ms += a;
+            static const int from[5] = {0, 1, 2, 4, 5};
             for (int mb = 0; mb < nmb; ++mb)
                 for (int k = 0; k < 5; ++k) {
-                    const size_t i = kSec + (size_t(l) * size_t(nmb) + size_t(mb)) * 6 + size_t(k);
+                    if (k >= 3 && mb >= (n + kQ4eFfn - 1) / kQ4eFfn) continue;
+                    const size_t i = kSec + (size_t(l) * size_t(nmb) + size_t(mb)) * 7 + size_t(from[k]);
                     cudaEventElapsedTime(&a, ev_at(i), ev_at(i + 1));
                     sec[k] += a;
                     if (k == 2 && L[size_t(l)].full) mix_full += a;

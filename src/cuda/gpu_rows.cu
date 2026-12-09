@@ -86,8 +86,8 @@ __device__ __forceinline__ void block_argmax_r(float& v, int& idx, float* sv, in
 // ---- row kernels: the single-token kernels of ops.cu with a row index (blockIdx.x or .y) -----------------------
 // Depthwise conv over T consecutive tokens, channel by channel. out == nullptr: only the history moves (the commit).
 // write_back false: the history is left alone.
-__global__ void conv_rows_k(const float* qkv, int in_stride, float* hist, const float* w, float* out, int out_stride, int width,
-                            int T, bool write_back) {
+__device__ __forceinline__ void conv_rows_body(const float* qkv, int in_stride, float* hist, const float* w, float* out, int out_stride,
+                                               int width, int T, bool write_back) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= width) return;
     float h0 = hist[ch], h1 = hist[width + ch], h2 = hist[2 * width + ch];
@@ -113,6 +113,18 @@ __global__ void conv_rows_k(const float* qkv, int in_stride, float* hist, const 
     }
 }
 
+__global__ void conv_rows_k(const float* qkv, int in_stride, float* hist, const float* w, float* out, int out_stride, int width,
+                            int T, bool write_back) {
+    conv_rows_body(qkv, in_stride, hist, w, out, out_stride, width, T, write_back);
+}
+
+// every run's rows from its own history: grid (width / 256, runs)
+__global__ void conv_runs_k(const ops::RunState* __restrict__ runs, const float* qkv, const float* w, float* out, int width) {
+    const ops::RunState u = runs[blockIdx.y];
+    const int64_t at = static_cast<int64_t>(u.r0) * width;
+    conv_rows_body(qkv + at, width, u.hist, w, out ? out + at : nullptr, width, width, u.n, u.wb != 0);
+}
+
 // grid (n_heads, T), block 128
 __global__ void head_norm_rows_k(const float* in, int in_stride, float* out, int out_stride, int hd, float eps, float scale) {
     __shared__ double sm[32];
@@ -134,8 +146,8 @@ __global__ void head_norm_rows_k(const float* in, int in_stride, float* out, int
 // The delta rule over T tokens: one block per value head, one thread per value column, the state column in 128
 // registers for all T tokens; per token the statements of ops.cu's gdn_scan_kernel. o == nullptr skips the output (the
 // commit). write_back false: the state is not stored.
-__global__ void __launch_bounds__(128)
-    scan_rows_k(float* S, const float* qk, int qk_stride, const float* vsrc, int v_stride, const float* alpha, const float* beta,
+__device__ __forceinline__ void
+    scan_rows_body(float* S, const float* qk, int qk_stride, const float* vsrc, int v_stride, const float* alpha, const float* beta,
                 int ab_stride, const float* dt_bias, const float* ssm_a, float* o, int o_stride, int n_k_head, int hd, int dt_rank,
                 float scale, int T, bool write_back) {
     __shared__ float ks[2][128], qs[2][128];
@@ -175,6 +187,25 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
         for (int i = 0; i < 128; ++i) s[i * 128 + j] = st[i];
     }
+}
+
+__global__ void __launch_bounds__(128)
+    scan_rows_k(float* S, const float* qk, int qk_stride, const float* vsrc, int v_stride, const float* alpha, const float* beta,
+                int ab_stride, const float* dt_bias, const float* ssm_a, float* o, int o_stride, int n_k_head, int hd, int dt_rank,
+                float scale, int T, bool write_back) {
+    scan_rows_body(S, qk, qk_stride, vsrc, v_stride, alpha, beta, ab_stride, dt_bias, ssm_a, o, o_stride, n_k_head, hd, dt_rank, scale, T,
+                   write_back);
+}
+
+// one block per (value head, run): every conversation's recurrence beside the others'
+__global__ void __launch_bounds__(128)
+    scan_runs_k(const ops::RunState* __restrict__ runs, const float* qk, int qk_stride, const float* vsrc, int v_stride, const float* alpha,
+                const float* beta, int ab_stride, const float* dt_bias, const float* ssm_a, float* o, int o_stride, int n_k_head, int hd,
+                int dt_rank, float scale) {
+    const ops::RunState u = runs[blockIdx.y];
+    const int64_t r = u.r0;
+    scan_rows_body(u.S, qk + r * qk_stride, qk_stride, vsrc + r * v_stride, v_stride, alpha + r * ab_stride, beta + r * ab_stride, ab_stride,
+                   dt_bias, ssm_a, o ? o + r * o_stride : nullptr, o_stride, n_k_head, hd, dt_rank, scale, u.n, u.wb != 0);
 }
 
 // grid (n_heads, T), block 128
@@ -273,12 +304,14 @@ struct PassProf {
     }
 };
 
+constexpr int kPin = 32;   // ints a ring entry of the rows' arguments takes: position, kPassMax tokens
+
 bool Gpu::Impl::ensure_rows() {
     if (rw.ready) return true;
     if (c.dt_rank > 64) return false;  // the per-layer scan inputs keep 64 floats a row
     if (!ensure_dec_scratch()) return false;
     if (!rw.attn_scr && !(rw.attn_scr = dalloc<float>(dec::attn_scratch_floats(n_ctx, dec::kMaxRows, c.n_head)))) return false;
-    const size_t T = dec::kMaxRows;
+    const size_t T = size_t(row_cap);
     const size_t E = size_t(c.n_embd), vn = size_t(c.n_v_head) * c.gdn_head, qw = size_t(c.n_head) * c.hd, kvw = size_t(c.n_head_kv) * c.hd;
     const size_t qkv_w = size_t(c.qkv_w), qkn_w = 2 * size_t(c.n_k_head) * c.gdn_head;
     int n_gdn = 0;
@@ -304,14 +337,18 @@ bool Gpu::Impl::ensure_rows() {
     for (const Carve& cv : carve) total += (cv.n + 63) / 64 * 64;
     float* blob = dalloc<float>(total);
     int32_t* ids = dalloc<int32_t>(T * size_t(c.n_used) + 16);
-    int32_t* args = dalloc<int32_t>(16);
-    int32_t* am = dalloc<int32_t>(16);
-    if (!blob || !ids || !args || !am) return false;
+    int32_t* args = dalloc<int32_t>(kPin);
+    int32_t* am = dalloc<int32_t>(kPin);
+    int32_t* bpos = dalloc<int32_t>(kPin);
+    rw.d_runs = dalloc<uint8_t>(size_t(std::max(1, n_gdn)) * T * sizeof(ops::RunState));
+    if (!blob || !ids || !args || !am || !bpos || !rw.d_runs) return false;
     size_t at = 0;
     for (const Carve& cv : carve) {
         *cv.dst = blob + at;
         at += (cv.n + 63) / 64 * 64;
     }
+    rw.d_bpos = bpos;
+    if (cudaMallocHost(reinterpret_cast<void**>(&rw.bpin), sizeof(int32_t) * kPin * kRing) != cudaSuccess) return false;
     rw.x = x; rw.xn = xn; rw.o = o; rw.z = z; rw.gated = gated; rw.qfull = qfull; rw.kbuf = kbuf; rw.vbuf = vbuf; rw.qbuf = qbuf;
     rw.attn = attn; rw.rlog = rlog; rw.post = post; rw.wts = wts; rw.hbuf = hbuf; rw.dn = dn; rw.gs = gs; rw.us = us; rw.hs = hs;
     rw.shared = shared; rw.sg = sg; rw.rn = rn; rw.logits = logits;
@@ -319,12 +356,12 @@ bool Gpu::Impl::ensure_rows() {
     rw.ids = ids;
     rw.d_args = args;
     rw.d_am = am;
-    if (cudaMallocHost(reinterpret_cast<void**>(&rw.pin), sizeof(int32_t) * 16 * kRing) != cudaSuccess) return false;
+    if (cudaMallocHost(reinterpret_cast<void**>(&rw.pin), sizeof(int32_t) * kPin * kRing) != cudaSuccess) return false;
     rw.ready = true;
     return true;
 }
 
-bool Gpu::Impl::launch_rows(int T, bool wb) {
+bool Gpu::Impl::launch_rows(int T, bool wb, bool batched) {
     Impl& I = *this;
     const Cfg& c = I.c;
     cudaStream_t s = I.stream;
@@ -348,86 +385,115 @@ bool Gpu::Impl::launch_rows(int T, bool wb) {
         cudaStreamWaitEvent(s, e, 0);
     };
     bool ok = true;
+    auto f32_many = [&](const float* W0, const float* W1, const float* x, int xs, float* y0, float* y1, int ys, int n_out, int n_in, int nz) {
+        for (int at = 0; at < T; at += dec::kMaxRows)
+            ok &= dec::f32_cols(W0, W1, x + size_t(at) * xs, xs, y0 + size_t(at) * ys, y1 ? y1 + size_t(at) * ys : nullptr, ys, n_out, n_in,
+                                std::min(dec::kMaxRows, T - at), nz, s);
+    };
     int gi = 0;  // index of the delta-net layer among the delta-net layers
     PassProf pp(I.dec_prof, s);
     pp.mark("start");
-    const int* pt = I.pt();  // the live slot's page table
     ok &= embed_rows(I.embd.type, I.embd.p, rw.d_args + 1, T, rw.x, E, s);
+    // The K/V of rows [r0, r0 + n) of one conversation, whose first position is at `at` on the device.
+    auto attend = [&](const Layer& y, int l, int r0, int n, const int32_t* at) {
+        const int* pt = I.pt();  // the live slot's page table
+        float *qfull = rw.qfull + size_t(r0) * 2 * qw, *kbuf = rw.kbuf + size_t(r0) * kvw, *vbuf = rw.vbuf + size_t(r0) * kvw,
+              *qbuf = rw.qbuf + size_t(r0) * qw, *attn = rw.attn + size_t(r0) * qw;
+        if (I.kv.fmt == KvFormat::Q4) {
+            dec::attn_prep_q4(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
+                              I.kv.vs[size_t(l)], at, n, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
+            ok &= dec::attention_q4(qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], qfull, attn,
+                                    rw.attn_scr, at, n, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+        } else if (I.kv.fmt == KvFormat::Q8) {
+            dec::attn_prep_q8(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
+                              I.kv.vs[size_t(l)], at, n, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
+            ok &= dec::attention_q8(qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], qfull, attn,
+                                    rw.attn_scr, at, n, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+        } else {
+            dec::attn_prep(qfull, kbuf, vbuf, y.qn, y.kn, qbuf, I.kc[size_t(l)], I.vc[size_t(l)], at, n, 0, c.eps, c.rope_base,
+                           c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
+            ok &= dec::attention(qbuf, I.kc[size_t(l)], I.vc[size_t(l)], qfull, attn, rw.attn_scr, at, n, I.n_ctx, 0, c.n_head,
+                                 c.n_head_kv, c.hd, attn_scale, s, pt);
+        }
+    };
     for (int l = 0; l < c.n_layer_main; ++l) {
         const Layer& y = I.L[size_t(l)];
         if (I.df) I.df->capture(l, rw.x, T, 0, s);  // the drafter reads some layers' inputs
         ok &= dec::rmsnorm(rw.x, y.attn_norm, rw.xn, E, epsf, T, s);
         if (y.full) {
-            ok &= gemv_cols(y.q.type, y.q.p, rw.xn, E, rw.qfull, 2 * qw, 2 * qw, E, T, false, s);
-            ok &= gemv_cols(y.k.type, y.k.p, rw.xn, E, rw.kbuf, kvw, kvw, E, T, false, s);
-            ok &= gemv_cols(y.v.type, y.v.p, rw.xn, E, rw.vbuf, kvw, kvw, E, T, false, s);
-            if (I.kv.fmt == KvFormat::Q4) {
-                dec::attn_prep_q4(rw.qfull, rw.kbuf, rw.vbuf, y.qn, y.kn, rw.qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
-                                  I.kv.vs[size_t(l)], rw.d_args, T, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
-                ok &= dec::attention_q4(rw.qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], rw.qfull,
-                                        rw.attn, rw.attn_scr, rw.d_args, T, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
-            } else if (I.kv.fmt == KvFormat::Q8) {
-                dec::attn_prep_q8(rw.qfull, rw.kbuf, rw.vbuf, y.qn, y.kn, rw.qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)],
-                                  I.kv.vs[size_t(l)], rw.d_args, T, c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
-                ok &= dec::attention_q8(rw.qbuf, I.kv.kq[size_t(l)], I.kv.ks[size_t(l)], I.kv.vq[size_t(l)], I.kv.vs[size_t(l)], rw.qfull,
-                                        rw.attn, rw.attn_scr, rw.d_args, T, I.n_ctx, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+            ok &= gemv_many(y.q.type, y.q.p, rw.xn, E, rw.qfull, 2 * qw, 2 * qw, E, T, false, s);
+            ok &= gemv_many(y.k.type, y.k.p, rw.xn, E, rw.kbuf, kvw, kvw, E, T, false, s);
+            ok &= gemv_many(y.v.type, y.v.p, rw.xn, E, rw.vbuf, kvw, kvw, E, T, false, s);
+            if (!batched) {
+                attend(y, l, 0, T, rw.d_args);
             } else {
-                dec::attn_prep(rw.qfull, rw.kbuf, rw.vbuf, y.qn, y.kn, rw.qbuf, I.kc[size_t(l)], I.vc[size_t(l)], rw.d_args, T, 0,
-                               c.eps, c.rope_base, c.rope_dim, c.n_head, c.n_head_kv, c.hd, s, pt);
-                ok &= dec::attention(rw.qbuf, I.kc[size_t(l)], I.vc[size_t(l)], rw.qfull, rw.attn, rw.attn_scr, rw.d_args, T, I.n_ctx,
-                                     0, c.n_head, c.n_head_kv, c.hd, attn_scale, s, pt);
+                for (int k = 0; k < rw.n_runs; ++k) {
+                    ok &= I.select(rw.runs[k].slot);
+                    attend(y, l, rw.runs[k].r0, rw.runs[k].n, rw.d_bpos + k);
+                }
             }
-            ok &= gemv_cols(y.o.type, y.o.p, rw.attn, qw, rw.x, E, E, qw, T, true, s);
+            ok &= gemv_many(y.o.type, y.o.p, rw.attn, qw, rw.x, E, E, qw, T, true, s);
             pp.mark("rows attn layer");
         } else {
-            const size_t gb = size_t(gi) * dec::kMaxRows;
+            const size_t gb = size_t(gi) * size_t(row_cap);
             float* qkv = rw.qkv_k + gb * size_t(c.qkv_w);
             float* cv = rw.cv_k + gb * size_t(c.qkv_w);
             float* qkn = rw.qkn_k + gb * size_t(qkn_w);
             float* al = rw.al_k + gb * 64;
             float* be = rw.be_k + gb * 64;
             fork();
-            ok &= gemv_cols(y.gate.type, y.gate.p, rw.xn, E, rw.z, vn, vn, E, T, false, s2);
-            ok &= gemv_cols(y.qkv.type, y.qkv.p, rw.xn, E, qkv, c.qkv_w, c.qkv_w, E, T, false, s);
-            conv_rows_k<<<(c.qkv_w + 255) / 256, 256, 0, s>>>(qkv, c.qkv_w, I.hist[size_t(l)], y.conv, cv, c.qkv_w, c.qkv_w, T, wb);
+            ok &= gemv_many(y.gate.type, y.gate.p, rw.xn, E, rw.z, vn, vn, E, T, false, s2);
+            ok &= gemv_many(y.qkv.type, y.qkv.p, rw.xn, E, qkv, c.qkv_w, c.qkv_w, E, T, false, s);
+            if (!batched) {
+                conv_rows_k<<<(c.qkv_w + 255) / 256, 256, 0, s>>>(qkv, c.qkv_w, I.hist[size_t(l)], y.conv, cv, c.qkv_w, c.qkv_w, T, wb);
+            } else {
+                conv_runs_k<<<dim3(unsigned((c.qkv_w + 255) / 256), unsigned(rw.n_runs)), 256, 0, s>>>(
+                    static_cast<const ops::RunState*>(rw.d_runs) + size_t(gi) * size_t(row_cap), qkv, y.conv, cv, c.qkv_w);
+            }
             head_norm_rows_k<<<dim3(unsigned(2 * c.n_k_head), unsigned(T)), 128, 0, s>>>(cv, c.qkv_w, qkn, qkn_w, c.gdn_head, gdn_eps,
                                                                                           gdn_scale);
             if (y.alpha.type == F32 && y.beta.type == F32 && E <= 8192) {
-                ok &= dec::f32_cols(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), rw.xn, E, al, be, 64,
-                                    c.dt_rank, E, T, 2, s);
+                f32_many(reinterpret_cast<const float*>(y.alpha.p), reinterpret_cast<const float*>(y.beta.p), rw.xn, E, al, be, 64, c.dt_rank,
+                         E, 2);
             } else {
-                ok &= gemv_cols(y.alpha.type, y.alpha.p, rw.xn, E, al, 64, c.dt_rank, E, T, false, s);
-                ok &= gemv_cols(y.beta.type, y.beta.p, rw.xn, E, be, 64, c.dt_rank, E, T, false, s);
+                ok &= gemv_many(y.alpha.type, y.alpha.p, rw.xn, E, al, 64, c.dt_rank, E, T, false, s);
+                ok &= gemv_many(y.beta.type, y.beta.p, rw.xn, E, be, 64, c.dt_rank, E, T, false, s);
             }
-            scan_rows_k<<<c.n_v_head, c.gdn_head, 0, s>>>(I.S[size_t(l)], qkn, qkn_w, cv + qkn_w, c.qkv_w, al, be, 64, y.dtb, y.ssm_a, rw.o,
-                                                         vn, c.n_k_head, c.gdn_head, c.dt_rank, gdn_scale, T, wb);
+            if (!batched) {
+                scan_rows_k<<<c.n_v_head, c.gdn_head, 0, s>>>(I.S[size_t(l)], qkn, qkn_w, cv + qkn_w, c.qkv_w, al, be, 64, y.dtb, y.ssm_a, rw.o,
+                                                             vn, c.n_k_head, c.gdn_head, c.dt_rank, gdn_scale, T, wb);
+            } else {
+                scan_runs_k<<<dim3(unsigned(c.n_v_head), unsigned(rw.n_runs)), c.gdn_head, 0, s>>>(
+                    static_cast<const ops::RunState*>(rw.d_runs) + size_t(gi) * size_t(row_cap), qkn, qkn_w, cv + qkn_w, c.qkv_w, al, be, 64,
+                    y.dtb, y.ssm_a, rw.o, vn, c.n_k_head, c.gdn_head, c.dt_rank, gdn_scale);
+            }
             join();
             gate_rows_k<<<dim3(unsigned(c.n_v_head), unsigned(T)), 128, 0, s>>>(rw.o, rw.z, y.ssm_norm, rw.gated, c.gdn_head, c.eps, vn);
-            ok &= gemv_cols(y.out.type, y.out.p, rw.gated, vn, rw.x, E, E, vn, T, true, s);
+            ok &= gemv_many(y.out.type, y.out.p, rw.gated, vn, rw.x, E, E, vn, T, true, s);
             ++gi;
             pp.mark("rows gdn layer");
         }
 
         ok &= dec::rmsnorm(rw.x, y.post_norm, rw.post, E, epsf, T, s);
         if (c.n_ff > 0) {  // dense SwiGLU: x += down(silu(gate(post)) * up(post))
-            ok &= gemv_cols(y.fgate.type, y.fgate.p, rw.post, E, rw.gs, c.n_ff, c.n_ff, E, T, false, s);
-            ok &= gemv_cols(y.fup.type, y.fup.p, rw.post, E, rw.us, c.n_ff, c.n_ff, E, T, false, s);
+            ok &= gemv_many(y.fgate.type, y.fgate.p, rw.post, E, rw.gs, c.n_ff, c.n_ff, E, T, false, s);
+            ok &= gemv_many(y.fup.type, y.fup.p, rw.post, E, rw.us, c.n_ff, c.n_ff, E, T, false, s);
             pp.mark("rows ffn gate/up");
             ops::swiglu(rw.gs, rw.us, rw.hs, T * c.n_ff, s);
-            ok &= gemv_cols(y.fdown.type, y.fdown.p, rw.hs, c.n_ff, rw.x, E, E, c.n_ff, T, true, s);
+            ok &= gemv_many(y.fdown.type, y.fdown.p, rw.hs, c.n_ff, rw.x, E, E, c.n_ff, T, true, s);
             pp.mark("rows ffn down");
             continue;
         }
         fork();
-        ok &= gemv_cols(y.sgate.type, y.sgate.p, rw.post, E, rw.gs, c.n_ff_shexp, c.n_ff_shexp, E, T, false, s2);
-        ok &= gemv_cols(y.sup.type, y.sup.p, rw.post, E, rw.us, c.n_ff_shexp, c.n_ff_shexp, E, T, false, s2);
+        ok &= gemv_many(y.sgate.type, y.sgate.p, rw.post, E, rw.gs, c.n_ff_shexp, c.n_ff_shexp, E, T, false, s2);
+        ok &= gemv_many(y.sup.type, y.sup.p, rw.post, E, rw.us, c.n_ff_shexp, c.n_ff_shexp, E, T, false, s2);
         ops::swiglu(rw.gs, rw.us, rw.hs, T * c.n_ff_shexp, s2);
-        ok &= gemv_cols(y.sdown.type, y.sdown.p, rw.hs, c.n_ff_shexp, rw.shared, E, E, c.n_ff_shexp, T, false, s2);
+        ok &= gemv_many(y.sdown.type, y.sdown.p, rw.hs, c.n_ff_shexp, rw.shared, E, E, c.n_ff_shexp, T, false, s2);
         shexp_rows_k<<<T, 256, 0, s2>>>(y.shgate, rw.post, rw.sg, E);
         if (y.router.type == F32)
-            ok &= dec::f32_cols(reinterpret_cast<const float*>(y.router.p), nullptr, rw.post, E, rw.rlog, nullptr, c.n_expert, c.n_expert, E, T, 1, s);
+            f32_many(reinterpret_cast<const float*>(y.router.p), nullptr, rw.post, E, rw.rlog, nullptr, c.n_expert, c.n_expert, E, 1);
         else
-            ok &= gemv_cols(y.router.type, y.router.p, rw.post, E, rw.rlog, c.n_expert, c.n_expert, E, T, false, s);
+            ok &= gemv_many(y.router.type, y.router.p, rw.post, E, rw.rlog, c.n_expert, c.n_expert, E, T, false, s);
         ok &= dec::topk(rw.rlog, c.n_expert, c.n_used, T, rw.ids, rw.wts, s);
         const int pairs = T * c.n_used;
         if (!gemv_experts_gate_up(y.ge.type, y.ge.p, y.ue.p, y.ge_bytes, rw.ids, pairs, rw.post, rw.hbuf, c.n_ff_exp, E, s, c.n_used, E)) {
@@ -447,7 +513,7 @@ bool Gpu::Impl::launch_rows(int T, bool wb) {
         combine_rows_k<<<dim3(unsigned((E + 255) / 256), unsigned(T)), 256, 0, s>>>(rw.x, rw.dn, rw.wts, rw.shared, rw.sg, E, c.n_used);
     }
     ok &= dec::rmsnorm(rw.x, I.out_norm, rw.rn, E, epsf, T, s);
-    ok &= gemv_cols(I.head.type, I.head.p, rw.rn, E, rw.logits, c.n_vocab, c.n_vocab, E, T, false, s);
+    ok &= gemv_many(I.head.type, I.head.p, rw.rn, E, rw.logits, c.n_vocab, c.n_vocab, E, T, false, s);
     pp.mark("rows head");
     return ok && cudaGetLastError() == cudaSuccess;
 }
@@ -463,7 +529,7 @@ bool Gpu::Impl::launch_commit(int n) {
     for (int l = 0; l < c.n_layer_main; ++l) {
         const Layer& y = I.L[size_t(l)];
         if (y.full) continue;
-        const size_t gb = size_t(gi) * dec::kMaxRows;
+        const size_t gb = size_t(gi) * size_t(row_cap);
         const float* qkv = rw.qkv_k + gb * size_t(c.qkv_w);
         const float* cv = rw.cv_k + gb * size_t(c.qkv_w);
         const float* qkn = rw.qkn_k + gb * size_t(qkn_w);
@@ -505,6 +571,96 @@ bool Gpu::Impl::rows_exec(int slot, int T, bool flag, int mode) {
     return cudaGraphLaunch(rw.gx[slot], s) == cudaSuccess;
 }
 
+// Rows of several conversations in one pass: every weight is read once for all of them, the K/V and delta-net work runs per
+// run on its own slot, and a row's arithmetic is the one step() or step_rows() gives it. Never captured: the slot pointers
+// differ from pass to pass. A run of one row is certain and advances its slot; a longer one waits for commit_rows_runs.
+bool Gpu::Impl::step_rows_runs(const int* seq, const int32_t* tokens, const int* pos, const int* rows, int n_runs) {
+    Impl& I = *this;
+    if (n_runs < 1 || n_runs > I.row_cap || !I.ensure_dec_scratch() || !I.ensure_rows()) return false;
+    I.rw.n_runs = 0;
+    int T = 0;
+    for (int k = 0; k < n_runs; ++k) {
+        const int n = rows ? rows[k] : 1;
+        if (n < 1 || n > dec::kMaxRows || T + n > I.row_cap || pos[k] < 0 || pos[k] + n > I.n_ctx || !I.select(seq[k]) || !I.pages_for(pos[k], pos[k] + n))
+            return false;
+        I.rw.runs[k] = {seq[k], T, n, pos[k]};
+        T += n;
+    }
+    cudaStream_t s = I.stream;
+    const int slot = I.ring++ % Impl::kRing;
+    if (cudaEventSynchronize(I.pin_ev[slot]) != cudaSuccess) return false;
+    int32_t *pin = I.rw.pin + kPin * slot, *bpin = I.rw.bpin + kPin * slot;
+    pin[0] = pos[0];
+    for (int t = 0; t < T; ++t) pin[1 + t] = tokens[t];
+    for (int k = 0; k < n_runs; ++k) bpin[k] = pos[k];
+    if (cudaMemcpyAsync(I.rw.d_args, pin, size_t(T + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(I.rw.d_bpos, bpin, sizeof(int32_t) * size_t(n_runs), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaEventRecord(I.pin_ev[slot], s) != cudaSuccess)
+        return false;
+    I.rw.pending = 0;  // no window of step_rows to commit
+    I.rw.n_runs = n_runs;
+    return I.rows_run_table(nullptr) && I.launch_rows(T, false, true);
+}
+
+// Where each run's states are, for every delta-net layer. keep == nullptr: the pass (a run of one row writes back);
+// else the replay of each longer run's first keep[k] rows, and *n_runs of the table are those.
+bool Gpu::Impl::rows_run_table(const int* keep) {
+    std::vector<ops::RunState> t;
+    int n_gdn = 0, at = 0;
+    for (int l = 0; l < c.n_layer_main; ++l) n_gdn += L[size_t(l)].full ? 0 : 1;
+    t.resize(size_t(std::max(1, n_gdn)) * size_t(row_cap));
+    for (int k = 0; k < rw.n_runs; ++k) {
+        const Rows::Run& u = rw.runs[k];
+        if (keep && u.n == 1) continue;
+        const bool cur = u.slot == st.cur;
+        const Slot& sl = st.slots[size_t(u.slot)];
+        for (int l = 0, gi = 0; l < c.n_layer_main; ++l) {
+            if (L[size_t(l)].full) continue;
+            t[size_t(gi++) * size_t(row_cap) + size_t(at)] = ops::RunState{(cur ? S : sl.S)[size_t(l)], (cur ? hist : sl.hist)[size_t(l)], u.r0,
+                                                                          keep ? keep[k] : u.n, keep ? 1 : int(u.n == 1), 0};
+        }
+        ++at;
+    }
+    return cudaMemcpyAsync(rw.d_runs, t.data(), t.size() * sizeof(ops::RunState), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+}
+
+// The first keep[k] rows of every run are what its slot read: a longer run's state is replayed from the saved scan inputs.
+bool Gpu::Impl::commit_rows_runs(const int* keep) {
+    Impl& I = *this;
+    const Cfg& c = I.c;
+    cudaStream_t s = I.stream;
+    const int n_runs = I.rw.n_runs;
+    if (n_runs < 1) return false;
+    int longer = 0;
+    for (int k = 0; k < n_runs; ++k) {
+        if (keep && (keep[k] < 1 || keep[k] > I.rw.runs[k].n)) {
+            I.rw.n_runs = 0;
+            return false;
+        }
+        longer += keep && I.rw.runs[k].n > 1;
+    }
+    const int qkn_w = 2 * c.n_k_head * c.gdn_head, vn = c.n_v_head * c.gdn_head;
+    const float gdn_scale = static_cast<float>(1.0 / std::sqrt(double(c.gdn_head)));
+    bool ok = !longer || I.rows_run_table(keep);
+    for (int l = 0, gi = 0; ok && longer && l < c.n_layer_main; ++l) {
+        const Layer& y = I.L[size_t(l)];
+        if (y.full) continue;
+        const ops::RunState* t = static_cast<const ops::RunState*>(rw.d_runs) + size_t(gi) * size_t(I.row_cap);
+        const size_t at = size_t(gi++) * size_t(I.row_cap);
+        conv_runs_k<<<dim3(unsigned((c.qkv_w + 255) / 256), unsigned(longer)), 256, 0, s>>>(t, rw.qkv_k + at * c.qkv_w, y.conv, nullptr, c.qkv_w);
+        scan_runs_k<<<dim3(unsigned(c.n_v_head), unsigned(longer)), c.gdn_head, 0, s>>>(
+            t, rw.qkn_k + at * qkn_w, qkn_w, rw.cv_k + at * c.qkv_w + qkn_w, c.qkv_w, rw.al_k + at * 64, rw.be_k + at * 64, 64, y.dtb, y.ssm_a,
+            nullptr, vn, c.n_k_head, c.gdn_head, c.dt_rank, gdn_scale);
+    }
+    for (int k = 0; I.df && k < n_runs; ++k) {
+        const Rows::Run& run = I.rw.runs[k];
+        ok &= I.select(run.slot);
+        if (run.pos >= I.df_from) I.df_ingest(0, run.r0, keep ? keep[k] : 1, run.pos);  // a failure only costs the drafter its context
+    }
+    I.rw.n_runs = 0;
+    return ok && cudaGetLastError() == cudaSuccess;
+}
+
 bool Gpu::step_rows(const int32_t* tokens, int T, int pos0, bool write_back) {
     Impl& I = *p_;
     // qwen4exp's verify window is q4e_step_rows (gpu_q4e.cu), whose rows live in its own workspace: this body walks the
@@ -517,7 +673,7 @@ bool Gpu::step_rows(const int32_t* tokens, int T, int pos0, bool write_back) {
     cudaStream_t s = I.stream;
     const int slot = I.ring++ % Impl::kRing;
     if (cudaEventSynchronize(I.pin_ev[slot]) != cudaSuccess) return false;
-    int32_t* pin = I.rw.pin + 16 * slot;
+    int32_t* pin = I.rw.pin + kPin * slot;
     pin[0] = pos0;
     for (int t = 0; t < T; ++t) pin[1 + t] = tokens[t];
     if (cudaMemcpyAsync(I.rw.d_args, pin, 16 * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
@@ -546,7 +702,7 @@ bool Gpu::commit(int n) {
 bool Gpu::read_logits_rows(float* out, int T) {
     Impl& I = *p_;
     if (I.q4e) return false;   // q4e_read_logits_rows is the accessor for that window
-    if (!I.rw.ready || T < 1 || T > dec::kMaxRows) return false;
+    if (!I.rw.ready || T < 1 || T > I.row_cap) return false;
     cudaStreamSynchronize(I.stream);
     return cudaMemcpy(out, I.rw.logits, size_t(T) * size_t(I.c.n_vocab) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
@@ -554,7 +710,7 @@ bool Gpu::read_logits_rows(float* out, int T) {
 bool Gpu::argmax_rows(int32_t* out, int T) {
     Impl& I = *p_;
     if (I.q4e) return false;   // q4e_argmax_rows is the accessor for that window
-    if (!I.rw.ready || T < 1 || T > dec::kMaxRows) return false;
+    if (!I.rw.ready || T < 1 || T > I.row_cap) return false;
     argmax_rows_k<<<T, 1024, 0, I.stream>>>(I.rw.logits, I.c.n_vocab, I.rw.d_am);
     if (cudaMemcpyAsync(out, I.rw.d_am, size_t(T) * sizeof(int32_t), cudaMemcpyDeviceToHost, I.stream) != cudaSuccess) return false;
     return cudaStreamSynchronize(I.stream) == cudaSuccess;
@@ -710,10 +866,31 @@ bool Gpu::mtp_load(const model::Model& m) {
     if (cudaMallocHost(reinterpret_cast<void**>(&M.pin), sizeof(int32_t) * 16 * Impl::kRing) != cudaSuccess) return false;
     cudaMemset(M.hout, 0, T * E * sizeof(float));
     M.ready = true;
+    I.mtp_slot_kv();
     return true;
 }
 
-bool Gpu::Impl::launch_mtp(int T, bool hm) {
+// A window of the block's K/V for every slot; one that does not fit shares the first, and only its drafts suffer.
+void Gpu::Impl::mtp_slot_kv() {
+    Mtp& M = mtp;
+    if (!M.ready || st.slots.size() < 2) return;
+    if (M.per.empty()) M.per.assign(size_t(st.cur) + 1, {M.kc, M.vc});  // the one there is, the live slot's
+    const size_t kv_n = size_t(M.cap) * c.n_head_kv * c.hd, v_n = size_t(c.n_head_kv) * c.hd * size_t(M.vpitch);
+    const std::pair<__half*, __half*> first = M.per[0];
+    while (M.per.size() < st.slots.size()) {
+        __half *kc = dalloc<__half>(kv_n), *vc = dalloc<__half>(v_n);
+        if (!kc || !vc) {
+            cudaGetLastError();
+            M.per.push_back(first);
+            continue;
+        }
+        cudaMemset(kc, 0, kv_n * sizeof(__half));
+        cudaMemset(vc, 0, v_n * sizeof(__half));
+        M.per.push_back({kc, vc});
+    }
+}
+
+bool Gpu::Impl::launch_mtp(int T, bool hm, int h_row) {
     Impl& I = *this;
     const Cfg& c = I.c;
     Mtp& M = I.mtp;
@@ -738,7 +915,7 @@ bool Gpu::Impl::launch_mtp(int T, bool hm) {
     // x = eh_proj([rms(embed(token)) ; rms(h)])
     ok &= embed_rows(I.embd.type, I.embd.p, M.d_args + 1, T, M.xn, E, s);
     ok &= dec::rmsnorm(M.xn, M.enorm, M.cat, E, epsf, T, s, 2 * E);
-    ok &= dec::rmsnorm(hm ? M.hout : rw.x, M.hnorm, M.cat + E, E, epsf, T, s, 2 * E);
+    ok &= dec::rmsnorm(hm ? M.hout : rw.x + size_t(h_row) * E, M.hnorm, M.cat + E, E, epsf, T, s, 2 * E);
     ok &= gemv_cols(M.eh.type, M.eh.p, M.cat, 2 * E, M.x, E, E, 2 * E, T, false, s);
     pp.mark("mtp embed+eh");
     // attention, residual on x
@@ -800,6 +977,22 @@ bool Gpu::mtp_rows(const int32_t* tokens, int T, int q0, bool h_from_mtp) {
     if (cudaMemcpyAsync(I.mtp.d_args, pin, 16 * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
     if (cudaEventRecord(I.pin_ev[slot], s) != cudaSuccess) return false;
     return I.rows_exec(24 + (T - 1) * 2 + (h_from_mtp ? 1 : 0), T, h_from_mtp, 2);
+}
+
+bool Gpu::mtp_rows_from(const int32_t* tokens, int T, int q0, int h_row) {
+    Impl& I = *p_;
+    if (I.q4e || !I.mtp.ready || !I.rw.ready || T < 1 || T > dec::kMaxRows || q0 < 0 || q0 + T > I.mtp.cap || h_row < 0 ||
+        h_row + T > I.row_cap || !tokens)
+        return false;
+    cudaStream_t s = I.stream;
+    const int slot = I.ring++ % Impl::kRing;
+    if (cudaEventSynchronize(I.pin_ev[slot]) != cudaSuccess) return false;
+    int32_t* pin = I.mtp.pin + 16 * slot;
+    pin[0] = q0;
+    for (int t = 0; t < T; ++t) pin[1 + t] = tokens[t];
+    if (cudaMemcpyAsync(I.mtp.d_args, pin, 16 * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaEventRecord(I.pin_ev[slot], s) != cudaSuccess) return false;
+    return I.launch_mtp(T, false, h_row);
 }
 
 bool Gpu::mtp_argmax_p(int32_t* out, float* prob, int T) {

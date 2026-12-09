@@ -5,6 +5,7 @@
 // The fake predicts, after the forward pass at position p, script[p + 1 - gen_from] (then the end token),
 // and counts every call, so the tests can say what the server fed the backend: how many forward passes,
 // how many resets, and that positions were always consecutive.
+#include "limbo/gguf.hpp"
 #include "limbo/check.hpp"
 #include "limbo/chat.hpp"
 #include "limbo/http.hpp"
@@ -12,6 +13,7 @@
 #include "limbo/kvpool.hpp"
 #include "limbo/ngram.hpp"
 #include "limbo/serve.hpp"
+#include "limbo/vocab.hpp"
 #include "limbo/tok.hpp"
 #include "limbo/vlog.hpp"
 
@@ -33,6 +35,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -259,7 +263,7 @@ struct SnapFake : Fake {
 // are not modelled (the state chain is). Sharing a prefix then shows as pages held once.
 struct PoolFake : SnapFake {
     limbo::kv::PagePool pp;
-    PoolFake(int vocab, int32_t end, int pages, int n_ctx) : SnapFake(vocab, end), pp(pages, (n_ctx + 255) / 256, 8) { ctx = n_ctx; }
+    PoolFake(int vocab, int32_t end, int pages, int n_ctx, int tables = 8) : SnapFake(vocab, end), pp(pages, (n_ctx + 255) / 256, tables) { ctx = n_ctx; }
     void reset() override {
         SnapFake::reset();
         pp.cut(cur, 0);
@@ -290,6 +294,57 @@ struct PoolFake : SnapFake {
         return ok;
     }
     int room(int at) const override { return pp.room(cur, at); }
+};
+
+// A PoolFake whose next token is a letter picked by the hash of everything its slot has read: an answer is right only if the
+// request's own tokens, all of them and nothing else, went into its slot. It records the size of the batched steps.
+struct HashFake : PoolFake {
+    std::vector<int32_t> alpha;
+    std::atomic<int> max_batch{0}, n_batches{0};
+    HashFake(int vocab, int32_t end, int pages, int n_ctx, int slots) : PoolFake(vocab, end, pages, n_ctx, slots) { n_slots_max = slots, slots_max = 64; }
+    std::atomic<bool> throw_reset{false};  // the next reset fails once
+    void reset() override {
+        if (throw_reset.exchange(false)) throw std::runtime_error("reset failed");
+        PoolFake::reset();
+    }
+    int batch_max() const override { return 16; }
+    // With `guesses` set it speculates inside the batched steps, as GpuBackend does: a row with a pick returns 1..4 tokens, all
+    // but the last read at consecutive positions (greedy rows only here), and now and then a row is left unguessed.
+    std::atomic<bool> guesses{false};
+    std::atomic<int> n_guessed{0};
+    int turn = 0;
+    bool spec_ready() const override { return guesses.load(); }
+    bool forward_batch(Row* rows, int n) override {
+        max_batch = std::max(max_batch.load(), n);
+        ++n_batches;
+        if (!guesses.load()) return serve::Backend::forward_batch(rows, n);
+        for (int i = 0; i < n; ++i) {
+            Row& r = rows[i];
+            if (!select_slot(r.slot)) return false;
+            ++turn;
+            if (!r.pick || r.room < 2 || turn % 5 == 0) {
+                r.greedy = forward_greedy(r.token, r.pos);
+                continue;
+            }
+            const int want = std::min(1 + turn % 4, r.room);
+            const float* lg = forward(r.token, r.pos);
+            for (int k = 1;; ++k) {
+                const int32_t t = serve::Sampler::argmax(lg, nv);
+                r.next[k - 1] = t;
+                r.n = k;
+                if (k == want || (r.pick->stop && r.pick->stop(t))) break;
+                lg = forward(t, r.pos + k);
+            }
+            n_guessed += r.n - 1;
+        }
+        return true;
+    }
+    const float* forward(int32_t t, int pos) override {
+        PoolFake::forward(t, pos);
+        std::fill(logits.begin(), logits.end(), 0.f);
+        logits[size_t(alpha[size_t(home[size_t(cur)].h >> 17) % alpha.size()])] = 10.f;
+        return logits.data();
+    }
 };
 
 // A PoolFake that drafts from the slots' tapes (limbo::ngram, wired to the backend calls as GpuBackend wires it) in decode_spec: every
@@ -579,7 +634,53 @@ std::string call_text(const std::string& name, const std::vector<std::pair<std::
 
 }  // namespace
 
+// A GGUF of metadata alone: general.sampling.* as given (strings stand for "wrong type").
+fs::path sampling_gguf(const char* name, const std::vector<std::pair<std::string, float>>& kv) {
+    std::string b;
+    auto raw = [&](const void* p, size_t n) { b.append(static_cast<const char*>(p), n); };
+    auto u32 = [&](uint32_t v) { raw(&v, 4); };
+    auto u64 = [&](uint64_t v) { raw(&v, 8); };
+    auto str = [&](const std::string& s) {
+        u64(s.size());
+        raw(s.data(), s.size());
+    };
+    u32(0x46554747);  // "GGUF"
+    u32(3);
+    u64(0);  // tensors
+    u64(kv.size() + 1);
+    str("general.architecture");
+    u32(8);
+    str("qwen35moe");
+    for (const auto& e : kv) {
+        str(e.first);
+        u32(6);  // F32
+        raw(&e.second, 4);
+    }
+    while (b.size() % 32) b.push_back(0);
+    const fs::path p = limbo::test::tmp_dir("serve") / name;
+    std::ofstream(p, std::ios::binary | std::ios::trunc) << b;
+    return p;
+}
+
 int main() {
+    // ---- the model file's sampling defaults ----
+    {
+        std::string e;
+        const auto g = limbo::gguf::File::open(sampling_gguf("sampling.gguf", {{"general.sampling.temp", 0.5f},
+                                                                              {"general.sampling.top_k", 20.f},
+                                                                              {"general.sampling.top_p", 0.75f}}).string(), &e);
+        CHECK(g != nullptr, "sampling: the metadata-only file opens");
+        if (g) {
+            const serve::SamplerParams s = serve::model_sampling(*g, {});
+            CHECK(s.temperature == 0.5 && s.top_k == 20 && s.top_p == 0.75 && s.min_p == 0.0, "sampling: the file's values are the defaults, the rest stays");
+        }
+        const auto bad = limbo::gguf::File::open(sampling_gguf("sampling-bad.gguf", {{"general.sampling.temp", -1.f}, {"general.sampling.top_p", 7.f}}).string(), &e);
+        if (bad) {
+            const serve::SamplerParams s = serve::model_sampling(*bad, {});
+            CHECK(s.temperature == 1.0 && s.top_p == 1.0, "sampling: out-of-range values are ignored");
+        }
+    }
+
     MiniVocab mv;
     const limbo::tok::Tokenizer tokenizer(mv.v);
 
@@ -613,6 +714,31 @@ int main() {
     so.header_timeout_ms = 400;
     so.body_timeout_ms = 2000;
     so.max_body_bytes = 1u << 20;
+    // next() must not retain an unbounded number of sockets that have not sent request headers.
+    {
+        limbo::http::ServerOptions capped = so;
+        capped.max_pending_connections = 1;
+        auto limited = limbo::http::Server::listen("127.0.0.1", 0, &err, capped);
+        CHECK(limited != nullptr, "http limits: a capped server binds");
+        if (limited) {
+            Sock idle;
+            CHECK(idle.dial(limited->port()), "http limits: the first client connects");
+            limbo::http::Server::Incoming incoming;
+            CHECK(!limited->next(&incoming, 50), "http limits: the silent client occupies the only pending slot");
+            Sock excess;
+            CHECK(excess.dial(limited->port()), "http limits: an excess client connects");
+            excess.send_all("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(!limited->next(&incoming, 100), "http limits: excess connection is closed while the pending cap is full");
+            ::close(std::exchange(idle.fd, -1));
+            Sock allowed;
+            CHECK(allowed.dial(limited->port()), "http limits: a new client connects after the silent client leaves");
+            allowed.send_all("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(limited->next(&incoming, 500) && incoming.request.path == "/health",
+                  "http limits: the listener accepts requests again after capacity is freed");
+            if (incoming.conn) incoming.conn->respond(200, "text/plain", "ok");
+        }
+    }
+
     auto server = limbo::http::Server::listen("127.0.0.1", 0, &err, so);
     CHECK(server != nullptr, "serve: the server binds an ephemeral port on 127.0.0.1");
     if (!server) return limbo::test::finish("serve");
@@ -1111,6 +1237,34 @@ int main() {
             const Resp r = read_response(s);
             CHECK(got100 && r.status == 200 && str_at(json(r.body), {"choices", "0", "message", "content"}) == "chunky", "framing: Expect: 100-continue and a chunked request body");
         }
+        // Reject ambiguous framing before consuming any body bytes.
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n");
+            CHECK(read_response(s).status == 400, "framing: Content-Length and Transfer-Encoding together are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n");
+            CHECK(read_response(s).status == 400, "framing: duplicate Content-Length headers are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n");
+            CHECK(read_response(s).status == 400, "framing: duplicate Transfer-Encoding headers are rejected");
+        }
+        {
+            Sock s;
+            s.dial(port);
+            std::string wire = "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+            for (int i = 0; i < 65; ++i) wire += "X-Trailer: a\r\n";
+            wire += "\r\n";
+            s.send_all(wire);
+            CHECK(read_response(s).status == 400, "framing: excessive chunk trailer count is rejected");
+        }
     }
 
     // ---- other requests are answered while one runs; the rest wait their turn ----
@@ -1223,6 +1377,42 @@ int main() {
             in2 = in2 && t <= 1;
         }
         CHECK(in2, "sampler: top_k 2 never leaves the two best");
+        {  // a vocabulary of several blocks and a ragged end: the vector passes against the plain ones
+            std::vector<float> big(1003);
+            for (size_t i = 0; i < big.size(); ++i) big[i] = float((i * 7919) % 1009) * 0.01f - 5.f;
+            big[5] = std::nanf(""), big[600] = -INFINITY, big[701] = 9.f, big[1001] = 9.f;
+            CHECK(limbo::vocab::argmax(big.data(), 1003) == 701, "vocab: the argmax is the lowest id of a tie, never a NaN");
+            big[5] = 0.f;
+            std::vector<double> part;
+            const double z = limbo::vocab::mass(big.data(), 1003, 9.f, 1.25f, &part);
+            double want = 0;
+            for (float v : big) want += std::exp((double(v) - 9.0) * 1.25);
+            CHECK(part.size() == 4 && std::fabs(z - want) < 1e-5 * want, "vocab: the softmax mass");
+            std::vector<int32_t> ids;
+            limbo::vocab::at_least(big.data(), 1003, 4.9f, &ids);
+            size_t n_want = 0;
+            for (float v : big) n_want += v >= 4.9f;
+            CHECK(ids.size() == n_want && std::is_sorted(ids.begin(), ids.end()), "vocab: the ids at or above a floor");
+            std::vector<float> peaks(1003, -50.f);
+            peaks[3] = std::log(5.f), peaks[700] = std::log(3.f), peaks[1002] = std::log(2.f);
+            serve::SamplerParams pk;
+            pk.temperature = 1.0;
+            serve::Sampler sp(pk, 11);
+            int a3 = 0, a7 = 0, a10 = 0;
+            for (int i = 0; i < 10000; ++i) {
+                const int t = sp.sample(peaks.data(), 1003);
+                a3 += t == 3, a7 += t == 700, a10 += t == 1002;
+            }
+            CHECK(a3 + a7 + a10 == 10000 && a3 > 4800 && a3 < 5200 && a7 > 2800 && a7 < 3200,
+                  "sampler: a draw over several blocks follows the softmax (5:3:2)");
+            serve::SamplerParams wide = pk;
+            wide.top_p = 0.999999;  // the cut lies past the first 256: the whole vocabulary is sorted
+            serve::Sampler sw(wide, 12);
+            std::vector<float> level(1003, 0.f);
+            bool far = false;
+            for (int i = 0; i < 200; ++i) far = far || sw.sample(level.data(), 1003) >= 256;
+            CHECK(far, "sampler: a top_p cut past the sorted prefix reaches the rest");
+        }
     }
 
     // ---- the tape with checkpoints and sessions: a backend that snapshots its state ----
@@ -1688,6 +1878,156 @@ int main() {
                   "homes: a tiny conversation's next user turn (a restore of under 64 tokens) stays in its home with nothing else in between, the other home untouched");
             CHECK(sf.n_bad_pos.load() == 0 && s3.checkpoints_held(0) <= 6 && s3.checkpoints_held(1) <= 6, "homes: positions stayed consecutive in both homes, never more checkpoints than slots");
 
+            stop3 = true;
+            th3.join();
+        }
+    }
+
+    // ---- bands: two conversations of different bands keep their own homes even when they share the opening ----
+    {
+        SnapFake bf(int(mv.v.tokens.size()), mv.im_end);
+        serve::Service sb(bf, tokenizer, *renderer, cfg);  // cfg carries two homes
+        std::string errb;
+        auto serverb = limbo::http::Server::listen("127.0.0.1", 0, &errb, so);
+        CHECK(serverb != nullptr && sb.slot_count() == 2, "bands: a server with two homes binds");
+        if (serverb && sb.slot_count() == 2) {
+            const int portb = serverb->port();
+            std::atomic<bool> stopb{false};
+            std::thread thb([&] { serverb->run([&](const limbo::http::Request& rq, limbo::http::Conn& c) { sb.handle(rq, c); }, stopb); });
+            auto toksb = [&](const Value& body) {
+                serve::ChatRequest cr;
+                serve::Prompt p;
+                std::string e;
+                if (!sb.parse_request(body, &cr, &e) || !sb.build_prompt(cr, &p, &e)) {
+                    std::printf("FAIL bands prompt: %s\n", e.c_str());
+                    ++limbo::test::failures();
+                }
+                return p.tokens;
+            };
+            auto askb = [&](const Value& body, const std::string& text) {
+                bf.script = enc(text);
+                bf.gen_from = int(toksb(body).size());
+                return request(portb, "POST", "/v1/chat/completions", json_str(body));
+            };
+            auto homeof = [&](const Resp& r) { return int(at(json(r.body), {"timings", "slot"}).i()); };
+            auto cachedof = [&](const Resp& r) { return int(at(json(r.body), {"usage", "prompt_tokens_details", "cached_tokens"}).i()); };
+            auto bodyb = [&](int band, const char* system, const char* user) {
+                Value b = json(R"({"max_tokens":24,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}})");
+                if (band > 0) b.set("band", Value::integer(band));
+                Value m = Value::array();
+                Value sm = Value::object();
+                sm.set("role", Value::string("system"));
+                sm.set("content", Value::string(system));
+                m.push(sm);
+                Value um = Value::object();
+                um.set("role", Value::string("user"));
+                um.set("content", Value::string(user));
+                m.push(um);
+                b.set("messages", m);
+                return b;
+            };
+            auto followb = [&](const Value& body, const Resp& r, const char* next_user) {
+                Value m = Value::array();
+                for (const Value& x : body.find("messages")->list()) m.push(x);
+                m.push(*at(json(r.body), {"choices", "0"}).find("message"));
+                Value um = Value::object();
+                um.set("role", Value::string("user"));
+                um.set("content", Value::string(next_user));
+                m.push(um);
+                Value b = body.clone();
+                b.set("messages", m);
+                return b;
+            };
+            const char* kSys = "You are terse. One short sentence.";
+            // band 2 goes first and claims the home it lands on; an unclassified request lands on the other.
+            const Resp b1 = askb(bodyb(2, kSys, "Weather in Rome?"), "Sunny.");
+            const int bhome = homeof(b1);
+            CHECK(b1.status == 200 && cachedof(b1) == 0, "bands: (setup) the first band-2 request reads cold");
+            const Resp u1 = askb(bodyb(0, kSys, "Unrelated question about titles."), "Rules.");
+            CHECK(homeof(u1) == 1 - bhome, "bands: an unclassified request with the same opening takes the other home (LRU than the fresh band-2 one is not implied: prefix routing skips both, LRU takes the never-used home)");
+            // A band-1 conversation that shares only the opening: without bands, plain LRU routing would take over
+            // the band-2 home (used first). With bands it goes to the unclaimed home instead, and the band-2 tape survives.
+            const uint64_t chain_b1 = bf.home[size_t(bhome)].h;
+            const Resp a1 = askb(bodyb(1, kSys, "Questions about homes?"), "Homes.");
+            CHECK(homeof(a1) == 1 - bhome && bf.home[size_t(bhome)].h == chain_b1,
+                  "bands: a band-1 conversation sharing only the opening takes the home this band may keep instead of evicting the band-2 home");
+            const Resp a2 = askb(followb(bodyb(1, kSys, "Questions about homes?"), a1, "And the tape?"), "A memory.");
+            CHECK(homeof(a2) == 1 - bhome && cachedof(a2) > 0, "bands: the band-1 follow-up reuses its own home's tape");
+            const Value b2_body = followb(bodyb(2, kSys, "Weather in Rome?"), b1, "In Oslo?");
+            const Resp b2 = askb(b2_body, "Snowing.");
+            CHECK(homeof(b2) == bhome && bf.home[size_t(bhome)].h == SnapFake::chain(toksb(b2_body), bf.script), "bands: the band-2 follow-up still finds its home where left it, and its whole opening tape was reused");
+            Value badband = bodyb(0, kSys, "?");
+            badband.set("band", Value::integer(-1));
+            CHECK(request(portb, "POST", "/v1/chat/completions", json_str(badband)).status == 400, "bands: a negative band is a 400, like every other malformed field");
+            // Explicit pins beat the band home: band 1 is at home in 1 - bhome, the request names bhome.
+            const Value a3_body = followb(followb(bodyb(1, kSys, "Questions about homes?"), a1, "And the tape?"), a2, "More?");
+            Value a3_pinned = a3_body.clone();
+            a3_pinned.set("id_slot", Value::integer(bhome));
+            CHECK(homeof(askb(a3_pinned, "Yes.")) == bhome, "bands: id_slot beats the band home");
+            askb(followb(bodyb(1, kSys, "Questions about homes?"), a1, "And the tape?"), "A memory.");
+            bf.script = enc("Yes.");
+            bf.gen_from = int(toksb(a3_body).size());
+            const Resp a4 = request(portb, "POST", "/v1/chat/completions", json_str(a3_body), "X-Limbo-Session: " + std::to_string(bhome) + "\r\n");
+            CHECK(a4.status == 200 && homeof(a4) == bhome, "bands: a numeric session pin beats the band home");
+
+            // An erased home is nobody's: a third band takes it and leaves the other band's tape alone.
+            askb(bodyb(1, kSys, "Band one again, from the start?"), "Fine.");
+            const int one = homeof(askb(bodyb(1, kSys, "Band one again, from the start?"), "Fine."));
+            const int two = 1 - one;
+            Value pin_two = bodyb(2, kSys, "Band two, here?");
+            pin_two.set("id_slot", Value::integer(two));
+            askb(pin_two, "Here.");  // two is band 2's and the most recently used
+            CHECK(request(portb, "POST", "/slots/" + std::to_string(two) + "?action=erase").status == 200, "bands: (setup) erase band 2's home");
+            CHECK(homeof(askb(bodyb(3, kSys, "A third band arrives?"), "Hello.")) == two, "bands: an erased home is unclaimed");
+            stopb = true;
+            thb.join();
+        }
+    }
+
+    // ---- bands, three homes: the eviction arm takes the coldest home it may, and a session label follows the move ----
+    {
+        SnapFake tf(int(mv.v.tokens.size()), mv.im_end);
+        tf.n_slots_max = 3;
+        serve::Config c3 = cfg;
+        c3.slots = 3;
+        serve::Service st(tf, tokenizer, *renderer, c3);
+        std::string err3;
+        auto srv3 = limbo::http::Server::listen("127.0.0.1", 0, &err3, so);
+        CHECK(srv3 != nullptr && st.slot_count() == 3, "bands: a server with three homes binds");
+        if (srv3 && st.slot_count() == 3) {
+            const int port3 = srv3->port();
+            std::atomic<bool> stop3{false};
+            std::thread th3([&] { srv3->run([&](const limbo::http::Request& rq, limbo::http::Conn& c) { st.handle(rq, c); }, stop3); });
+            auto ask3 = [&](int band, const std::string& user, const std::string& extra) {
+                Value b = json(R"({"max_tokens":24,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}})");
+                if (band > 0) b.set("band", Value::integer(band));
+                Value m = Value::array();
+                Value sm = Value::object();
+                sm.set("role", Value::string("system"));
+                sm.set("content", Value::string("You are terse. One short sentence."));
+                m.push(sm);
+                Value um = Value::object();
+                um.set("role", Value::string("user"));
+                um.set("content", Value::string(user));
+                m.push(um);
+                b.set("messages", m);
+                serve::ChatRequest cr;
+                serve::Prompt pr;
+                std::string e;
+                CHECK(st.parse_request(b, &cr, &e) && st.build_prompt(cr, &pr, &e), "bands: (setup) the prompt builds");
+                tf.script = enc("Ok.");
+                tf.gen_from = int(pr.tokens.size());
+                const Resp r = request(port3, "POST", "/v1/chat/completions", json_str(b), extra);
+                return r.status == 200 ? int(at(json(r.body), {"timings", "slot"}).i()) : -1;
+            };
+            const int five = ask3(5, "Band five speaks first.", "");
+            const int x = ask3(0, "An unclaimed conversation.", "");
+            const int y = ask3(0, "Another unclaimed one.", "");
+            CHECK(five >= 0 && x >= 0 && y >= 0 && five != x && five != y && x != y, "bands: (setup) three homes filled");
+            const int x2 = ask3(0, "An unclaimed conversation.", "");  // x is now warmer than y
+            const int moved = ask3(7, "A new band appears.", "X-Limbo-Session: beta\r\n");
+            CHECK(x2 == x && moved == y, "bands: sparing a foreign home, the coldest home it may take is taken");
+            CHECK(ask3(0, "Something else entirely.", "X-Limbo-Session: beta\r\n") == moved, "bands: the session label follows the band's choice");
             stop3 = true;
             th3.join();
         }
@@ -2397,6 +2737,373 @@ int main() {
             pf.sleep_us = 0;
             stop_y = true;
             th_y.join();
+        }
+    }
+
+    // ---- logprobs (E): the record rides the response, the numbers are exactly the fake's ----
+    {
+        // The fake's logits are exactly reproducible — one token at 10.0, the rest all zero — so the sampled
+        // token's log-probability is 10 - lse with lse = 10 + log(1 + (nv-1)·exp(-10)), and every zero-logit
+        // alternative sits at exactly -lse. The assertions compare the two to within float slack.
+        const double lse = 10.0 + std::log(1.0 + (double(fake.nv) - 1.0) * std::exp(-10.0));
+        const double near = 2e-2;  // the server sums nv exp() terms in double; the slack is float-cast slack.
+        auto num = [](const Value& v) { return v.is_number() ? v.d() : 1e9; };  // a missing number reads as far off
+        const Value lp_body = json(R"({"model":"x","messages":[{"role":"user","content":"Say hello."}],"max_tokens":4,
+            "temperature":0,"chat_template_kwargs":{"enable_thinking":false},"logprobs":2})");
+        arm(lp_body, "a");
+        const size_t n_exp = std::min<size_t>(4, fake.script.size() + 1);  // the script's tokens plus the end token, capped by max_tokens
+        // Every block after line 1154 runs on its own server — the main one was joined long ago.
+        std::string err;
+        auto srv = limbo::http::Server::listen("127.0.0.1", 0, &err);
+        CHECK(srv != nullptr, "logprobs: the server listens");
+        const int port_l = srv->port();
+        std::atomic<bool> stop_l{false};
+        std::thread th_l([&] { srv->run([&](const limbo::http::Request& rq, limbo::http::Conn& c) { svc.handle(rq, c); }, stop_l); });
+        auto chat_l = [&](const Value& body) { return request(port_l, "POST", "/v1/chat/completions", json_str(body)); };
+        const Resp lr = chat_l(lp_body);
+        const Value lj = json(lr.body);
+        const Value lcontent = at(lj, {"choices", "0", "logprobs", "content"});
+        CHECK(lr.status == 200 && lcontent.is_list() && lcontent.list().size() == n_exp,
+              "logprobs: one record per generated token, the end token recorded before the stop");
+        bool nums_ok = lcontent.is_list();
+        if (nums_ok)
+            for (const Value& e : lcontent.list()) {
+                const Value& top = at(e, {"top_logprobs"});
+                if (std::fabs(num(at(e, {"logprob"})) - (10.0 - lse)) > near || !top.is_list() || top.list().size() != 2 ||
+                    std::fabs(num(at(top, {"0", "logprob"})) - (10.0 - lse)) > near ||
+                    std::fabs(num(at(top, {"1", "logprob"})) - (0.0 - lse)) > near)
+                    nums_ok = false;
+            }
+        CHECK(nums_ok, "logprobs: the chosen token at 10-lse, the top two at 10-lse and -lse (the fake's exact numbers)");
+
+        // The streamed shape: the deltas carry no logprobs, the last chunk does — the whole table, same numbers.
+        arm(lp_body, "a");
+        const Value sb2 = json(R"({"model":"x","messages":[{"role":"user","content":"Say hello."}],"max_tokens":4,
+            "temperature":0,"chat_template_kwargs":{"enable_thinking":false},"logprobs":2,"stream":true})");
+        const Sse ss = parse_sse(chat_l(sb2).body);
+        CHECK(ss.done && !ss.events.empty(), "logprobs (stream): the stream ends with [DONE]");
+        bool streamed = false;
+        if (!ss.events.empty()) {
+            const Value& last = ss.events.back();
+            const Value lc = at(last, {"choices", "0", "logprobs", "content"});
+            streamed = str_at(last, {"choices", "0", "finish_reason"}) == "stop" && lc.is_list() && lc.list().size() == n_exp;
+            for (const Value& e : lc.list())
+                if (std::fabs(num(at(e, {"logprob"})) - (10.0 - lse)) > near) streamed = false;
+        }
+        CHECK(streamed, "logprobs (stream): the final chunk carries the whole record, the chosen tokens at 10-lse");
+        bool deltas_clean = true;
+        for (const Value& e : ss.events) {
+            const Value& ch0 = at(e, {"choices", "0"});
+            if (ch0.find("logprobs") != nullptr && str_at(e, {"choices", "0", "finish_reason"}) != "stop") deltas_clean = false;
+        }
+        CHECK(deltas_clean, "logprobs (stream): the per-token deltas never carry a logprobs field");
+
+        // `"logprobs": true` is OpenAI's other shape for 1; out of range is a 400.
+        arm(lp_body, "a");
+        const Value tb = json(R"({"model":"x","messages":[{"role":"user","content":"Say hello."}],"max_tokens":4,
+            "temperature":0,"chat_template_kwargs":{"enable_thinking":false},"logprobs":true})");
+        CHECK(chat_l(tb).status == 200, "logprobs: `true` is OpenAI's shape for the top 1");
+        const Resp bo = request(port_l, "POST", "/v1/chat/completions",
+                                R"({"messages":[{"role":"user","content":"x"}],"logprobs":30})");
+        CHECK(bo.status == 400 && str_at(json(bo.body), {"error", "message"}).find("logprobs") != std::string::npos,
+              "logprobs: 30 is out of range and is a 400");
+        // Top 1 is the row's highest, not whatever sits first in the row.
+        arm(lp_body, "a");
+        const Value one = json(chat_l(tb).body);
+        const Value top1 = at(one, {"choices", "0", "logprobs", "content", "0", "top_logprobs"});
+        CHECK(top1.is_list() && top1.list().size() == 1 &&
+                  std::fabs(num(at(top1, {"0", "logprob"})) - (10.0 - lse)) < near,
+              "logprobs: the top 1 is the highest logit");
+        arm(lp_body, "a");
+        CHECK(chat_l(json(R"({"messages":[{"role":"user","content":"Say hello."}],"max_tokens":4,"temperature":0,
+                  "logprobs":true,"top_logprobs":0})")).status == 200, "logprobs: top_logprobs 0 is OpenAI's, not a 400");
+
+        // Sampling: the record names the token that was drawn. At temperature 10 a draw is almost never the argmax.
+        const Value hot = json(R"({"messages":[{"role":"user","content":"Say hello."}],"max_tokens":8,"temperature":10,"seed":7,
+            "chat_template_kwargs":{"enable_thinking":false},"logprobs":2})");
+        arm(hot, "a");
+        const Value hc = at(json(chat_l(hot).body), {"choices", "0", "logprobs", "content"});
+        const double hot_lse = lse;  // the logits are the same; only the draw is hot
+        bool drawn = false;
+        if (hc.is_list())
+            for (const Value& e : hc.list())
+                if (std::fabs(num(at(e, {"logprob"})) - (0.0 - hot_lse)) < near) drawn = true;
+        CHECK(drawn, "logprobs: under sampling the record is of the drawn token, not of the argmax");
+
+        // No ask, no field: the table is not computed into any response that did not request it.
+        arm(lp_body, "a");
+        CHECK(json(chat_l(hello).body).find("logprobs") == nullptr, "logprobs: a request that did not ask never gets the field");
+        stop_l = true;
+        th_l.join();
+    }
+
+    // ---- Service::serve: requests side by side, their decode steps batched ----
+    {
+        std::vector<int32_t> alpha;
+        for (char c = 'a'; c <= 'z'; ++c) alpha.push_back(enc(std::string(1, c))[0]);
+        struct Rig {
+            HashFake hf;
+            std::unique_ptr<serve::Service> svc;
+            std::unique_ptr<limbo::http::Server> server;
+            std::atomic<bool> stop{false};
+            std::thread th;
+            Rig(int nv, int32_t end, int pages, int n_ctx, int slots, serve::Config c, const limbo::tok::Tokenizer& tk, const limbo::chat::Renderer& tp,
+                const std::vector<int32_t>& a, const limbo::http::ServerOptions& so)
+                : hf(nv, end, pages, n_ctx, slots) {
+                hf.alpha = a;
+                hf.chunk = 64;
+                c.slots = slots;
+                c.checkpoints = 2 * slots;
+                svc = std::make_unique<serve::Service>(hf, tk, tp, c);
+                std::string e;
+                server = limbo::http::Server::listen("127.0.0.1", 0, &e, so);
+                th = std::thread([this] { svc->serve(*server, stop); });
+            }
+            ~Rig() {
+                stop = true;
+                th.join();
+            }
+            int port() const { return server->port(); }
+        };
+        auto rig = [&](int pages, int n_ctx, int slots) {
+            return std::make_unique<Rig>(int(mv.v.tokens.size()), mv.im_end, pages, n_ctx, slots, cfg, tokenizer, *renderer, alpha, so);
+        };
+        auto body = [&](int i, int max_tokens, int len, bool stream) {
+            Value b = json(R"({"temperature":0,"cache_prompt":false,"chat_template_kwargs":{"enable_thinking":false}})");
+            b.set("max_tokens", Value::integer(max_tokens));
+            b.set("stream", Value::boolean(stream));
+            Value m = Value::object();
+            m.set("role", Value::string("user"));
+            m.set("content", Value::string("request " + std::to_string(i) + " " + std::string(size_t(len), char('a' + i % 26))));
+            Value msgs = Value::array();
+            msgs.push(m);
+            b.set("messages", msgs);
+            return b;
+        };
+        auto answer = [&](const Resp& r) -> std::string {  // the content, from a plain answer or from a stream
+            if (r.status != 200) return "status " + std::to_string(r.status) + " " + r.body;
+            if (!r.chunked) return str_at(json(r.body), {"choices", "0", "message", "content"});
+            std::string out;
+            for (size_t p = 0; (p = r.body.find("data: {", p)) != std::string::npos;) {
+                const size_t e = r.body.find("\n\n", p);
+                const Value c = at(json(r.body.substr(p + 6, e - p - 6)), {"choices", "0", "delta", "content"});
+                if (c.is_string()) out += c.s();
+                p = e;
+            }
+            return out;
+        };
+        auto at_once = [&](int port, const std::vector<Value>& bodies) {
+            std::vector<Resp> out(bodies.size());
+            std::vector<std::thread> ts;
+            for (size_t i = 0; i < bodies.size(); ++i)
+                ts.emplace_back([&, i, b = json_str(bodies[i])] { out[i] = request(port, "POST", "/v1/chat/completions", b); });
+            for (std::thread& x : ts) x.join();
+            return out;
+        };
+
+        {  // twelve requests, twelve slots
+            auto r = rig(64, 4096, 12);
+            CHECK(r->svc->slot_count() == 12, "side by side: twelve slots");
+            std::vector<Value> bodies;
+            std::vector<std::string> want;
+            for (int i = 0; i < 12; ++i) bodies.push_back(body(i, 60, 20 + 37 * (i % 5), i % 3 == 0));
+            for (const Value& b : bodies) want.push_back(answer(request(r->port(), "POST", "/v1/chat/completions", json_str(b))));
+            CHECK(want[0].size() == 60 && want[0] != want[1] && r->hf.max_batch.load() == 0, "side by side: one at a time, every step is alone");
+            r->hf.sleep_us = 500;
+            std::vector<Resp> got;
+            std::thread load([&] { got = at_once(r->port(), bodies); });
+            int most = 0;
+            double slowest = 0;
+            for (int k = 0; k < 400 && most < 12; ++k) {
+                const double t0 = now_ms();
+                const Value sl = json(request(r->port(), "GET", "/slots").body);
+                slowest = std::max(slowest, now_ms() - t0);
+                int n = 0;
+                if (sl.is_list())
+                    for (const Value& s : sl.list()) n += at(s, {"is_processing"}).is_bool() && at(s, {"is_processing"}).b();
+                most = std::max(most, n);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            load.join();
+            int right = 0;
+            for (int i = 0; i < 12; ++i) right += answer(got[size_t(i)]) == want[size_t(i)];
+            std::printf("     side by side: %d slots busy at once, largest batch %d, %d batched steps, slowest GET /slots %.0f ms\n", most, r->hf.max_batch.load(),
+                        r->hf.n_batches.load(), slowest);
+            CHECK(right == 12, "side by side: all twelve answers equal the one-at-a-time answers, streamed and not");
+            CHECK(most >= 9 && r->hf.max_batch.load() >= 9, "side by side: more than eight run at once and their steps are batched");
+            CHECK(r->hf.n_bad_pos.load() == 0 && r->hf.pp.consistent(), "side by side: positions consecutive in every slot, the pool consistent");
+        }
+        {  // guesses inside the batched steps: every answer as if each had run alone
+            auto r = rig(64, 4096, 12);
+            std::vector<Value> bodies;
+            std::vector<std::string> want;
+            for (int i = 0; i < 12; ++i) bodies.push_back(body(i, 60, 20 + 37 * (i % 5), i % 3 == 0));
+            for (const Value& b : bodies) want.push_back(answer(request(r->port(), "POST", "/v1/chat/completions", json_str(b))));
+            r->hf.guesses = true;
+            r->hf.sleep_us = 300;
+            const std::vector<Resp> got = at_once(r->port(), bodies);
+            int right = 0;
+            for (int i = 0; i < 12; ++i) right += answer(got[size_t(i)]) == want[size_t(i)];
+            CHECK(right == 12, "guessing side by side: all twelve answers equal the one-at-a-time answers");
+            CHECK(r->hf.n_guessed.load() > 100, "guessing side by side: tokens were taken ahead inside the batched steps");
+            CHECK(r->hf.n_bad_pos.load() == 0 && r->hf.pp.consistent(), "guessing side by side: positions consecutive, the pool consistent");
+        }
+        {  // snapshot slots the backend holds already are not budgeted again
+            HashFake hf(int(mv.v.tokens.size()), mv.im_end, 64, 4096, 12);
+            hf.alpha = alpha;
+            hf.set_snapshot_slots(24);                                   // as GpuBackend::open does
+            hf.free_b = 11 * hf.slot_b + (uint64_t(cfg.vram_reserve_mib) << 20);  // room for the slots' state and nothing more
+            serve::Config c = cfg;
+            c.slots = 12, c.checkpoints = 24;
+            serve::Service sv(hf, tokenizer, *renderer, c);
+            CHECK(sv.slot_count() == 12, "slots: the checkpoint slots already held are not counted twice");
+        }
+        {  // six conversations that open with the same long system prompt: it is read once and adopted by the others
+            auto r = rig(64, 4096, 6);
+            std::vector<Value> bodies;
+            std::vector<std::string> want;
+            for (int i = 0; i < 6; ++i) {
+                Value b = json(R"({"max_tokens":20,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}})");
+                Value msgs = Value::array();
+                // two system messages, as a template that adds its own renders them: the opening ends after the second
+                for (const auto& [role, text] : {std::pair<const char*, std::string>{"system", "short"}, {"system", std::string(1200, 's')},
+                                                 {"user", "agent " + std::to_string(i)}}) {
+                    Value m = Value::object();
+                    m.set("role", Value::string(role));
+                    m.set("content", Value::string(text));
+                    msgs.push(m);
+                }
+                b.set("messages", msgs);
+                bodies.push_back(b);
+            }
+            for (const Value& body_i : bodies) {  // the reference: read in full, one at a time (a Value copy shares its fields)
+                Value b = json(json_str(body_i));
+                b.set("cache_prompt", Value::boolean(false));
+                want.push_back(answer(request(r->port(), "POST", "/v1/chat/completions", json_str(b))));
+            }
+            for (int k = 0; k < 6; ++k) request(r->port(), "POST", "/slots/" + std::to_string(k) + "?action=erase", "{}");
+            r->hf.sleep_us = 100;
+            const std::vector<Resp> got = at_once(r->port(), bodies);
+            int right = 0, cached = 0;
+            for (int i = 0; i < 6; ++i) {
+                right += answer(got[size_t(i)]) == want[size_t(i)];
+                if (got[size_t(i)].status == 200) cached += at(json(got[size_t(i)].body), {"usage", "prompt_tokens_details", "cached_tokens"}).i() > 1000;
+            }
+            CHECK(right == 6, "shared opening: every answer is the one a full read gives");
+            CHECK(cached == 5 && r->hf.n_bad_pos.load() == 0 && r->hf.pp.consistent(), "shared opening: one request reads it, the other five adopt it");
+        }
+        {  // more requests than slots, pins, a client that leaves the queue
+            auto r = rig(64, 4096, 3);
+            std::vector<Value> bodies;
+            std::vector<std::string> want;
+            for (int i = 0; i < 8; ++i) bodies.push_back(body(i, 30, 40, i % 2 == 0));
+            bodies[5].set("id_slot", Value::integer(1));
+            bodies[6].set("id_slot", Value::integer(1));
+            for (const Value& b : bodies) want.push_back(answer(request(r->port(), "POST", "/v1/chat/completions", json_str(b))));
+            r->hf.sleep_us = 300;
+            Sock gone;
+            gone.dial(r->port());
+            const std::string gb = json_str(body(20, 30, 40, false));
+            std::vector<Resp> got;
+            std::thread load([&] { got = at_once(r->port(), bodies); });
+            gone.send_all("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: " + std::to_string(gb.size()) + "\r\n\r\n" + gb);
+            ::close(std::exchange(gone.fd, -1));
+            load.join();
+            int right = 0;
+            for (int i = 0; i < 8; ++i) right += answer(got[size_t(i)]) == want[size_t(i)];
+            CHECK(right == 8, "queue: eight requests on three slots are all answered, each correctly");
+            CHECK(at(json(got[5].body), {"timings", "slot"}).i() == 1, "queue: a pinned request waits for its slot");
+            CHECK(request(r->port(), "GET", "/health").status == 200 && r->hf.n_bad_pos.load() == 0, "queue: a client that left while waiting does not disturb it");
+        }
+        {  // overload is bounded and refused requests can be retried
+            serve::Config queue_cfg = cfg;
+            queue_cfg.max_queued_requests = 1;
+            queue_cfg.max_pending_body_bytes = 1u << 20;
+            auto r = std::make_unique<Rig>(int(mv.v.tokens.size()), mv.im_end, 64, 4096, 1,
+                                           queue_cfg, tokenizer, *renderer, alpha, so);
+            r->hf.sleep_us = 5000;
+            const std::string first_body = json_str(body(0, 200, 40, false));
+            const std::string second_body = json_str(body(1, 8, 40, false));
+            const std::string third_body = json_str(body(2, 8, 40, false));
+            Resp first, second;
+            std::thread first_thread([&] {
+                first = request(r->port(), "POST", "/v1/chat/completions", first_body);
+            });
+            for (int attempt = 0; attempt < 500 &&
+                 (r->svc->stats().requests.load() < 1 || r->hf.n_forward.load() == 0); ++attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(r->svc->stats().requests.load() >= 1 && r->hf.n_forward.load() > 0,
+                  "queue limit: first request is admitted and decoding");
+            std::thread second_thread([&] {
+                second = request(r->port(), "POST", "/v1/chat/completions", second_body);
+            });
+            for (int attempt = 0; attempt < 500 && r->svc->stats().requests.load() < 2; ++attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(r->svc->stats().requests.load() >= 2, "queue limit: one waiting request is admitted");
+            const Resp overflow = request(r->port(), "POST", "/v1/chat/completions", third_body);
+            first_thread.join();
+            second_thread.join();
+            CHECK(first.status == 200 && second.status == 200,
+                  "queue limit: active and queued requests complete");
+            CHECK(overflow.status == 503 && overflow.header("retry-after") == "1",
+                  "queue limit: excess request receives retryable 503");
+            CHECK(request(r->port(), "GET", "/health").status == 200 && r->hf.n_bad_pos.load() == 0,
+                  "queue limit: health endpoint and backend remain usable after overload");
+        }
+        {  // a slot that is running cannot be erased
+            auto r = rig(64, 4096, 2);
+            r->hf.sleep_us = 2000;
+            Value b = body(1, 200, 20, true);
+            b.set("id_slot", Value::integer(0));
+            const std::string s = json_str(b);
+            Sock c;
+            c.dial(r->port());
+            c.send_all("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: " + std::to_string(s.size()) + "\r\n\r\n" + s);
+            Resp head;
+            read_head(c, &head, 5000);
+            std::string chunk;
+            c.read_chunk(&chunk, 5000);
+            const Resp busy = request(r->port(), "POST", "/slots/0?action=erase", "{}");
+            const Resp idle = request(r->port(), "POST", "/slots/1?action=erase", "{}");
+            CHECK(busy.status == 503 && busy.header("retry-after") == "1" && idle.status == 200, "erase: a running slot says 503 retry, an idle one is erased");
+        }
+        {  // a pool that holds two of these at a time: the rest wait, nothing fails
+            auto r = rig(4, 1024, 4);
+            std::vector<Value> bodies;
+            std::vector<std::string> want;
+            for (int i = 0; i < 4; ++i) bodies.push_back(body(i, 20, 300, false));
+            for (const Value& b : bodies) want.push_back(answer(request(r->port(), "POST", "/v1/chat/completions", json_str(b))));
+            r->hf.sleep_us = 100;
+            const std::vector<Resp> got = at_once(r->port(), bodies);
+            int right = 0;
+            for (int i = 0; i < 4; ++i) right += answer(got[size_t(i)]).compare(0, 20, want[size_t(i)], 0, 20) == 0;
+            CHECK(right == 4 && r->hf.pp.consistent(), "pool full: requests wait for room (idle caches go first) and are all answered");
+            // two answers that grow into the same last page: one ends with finish_reason length, neither fails
+            std::vector<Value> grow{body(7, 900, 300, false), body(8, 900, 300, false)};
+            const std::vector<Resp> g = at_once(r->port(), grow);
+            CHECK(g[0].status == 200 && g[1].status == 200 && (str_at(json(g[0].body), {"choices", "0", "finish_reason"}) == "length" || str_at(json(g[1].body), {"choices", "0", "finish_reason"}) == "length"),
+                  "pool full: an answer that cannot grow finishes with length");
+        }
+        {  // a backend that throws while a request is admitted: that request fails, the server goes on
+            auto r = rig(64, 4096, 2);
+            const std::string ok = json_str(body(1, 5, 10, false));
+            request(r->port(), "POST", "/v1/chat/completions", ok);
+            r->hf.throw_reset = true;
+            const Resp bad = request(r->port(), "POST", "/v1/chat/completions", ok);
+            r->hf.throw_reset = false;
+            const Resp after = request(r->port(), "POST", "/v1/chat/completions", ok);
+            CHECK(bad.status == 500 && after.status == 200, "admission: a backend exception is a 500, not the end of the server");
+        }
+        {  // a prime steps aside for a request that waits
+            auto r = rig(64, 4096, 1);
+            r->hf.sleep_us = 1000;
+            const std::string prime = json_str(body(1, 1, 1500, false)), other = json_str(body(2, 5, 10, false));
+            Resp p;
+            std::thread first([&] { p = request(r->port(), "POST", "/v1/chat/completions", prime); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            const Resp o = request(r->port(), "POST", "/v1/chat/completions", other);
+            first.join();
+            CHECK(p.status == 503 && p.header("retry-after") == "1" && o.status == 200, "preempt: a prime gives its slot to a waiting request");
         }
     }
 

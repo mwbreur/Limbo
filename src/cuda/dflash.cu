@@ -32,6 +32,7 @@ namespace {
 constexpr uint32_t kBF16 = static_cast<uint32_t>(Type::BF16);
 constexpr int kRows = 8;      // the block, and the most rows of one ingest launch
 constexpr int kMaxDraftRows = kRows - 1;
+constexpr int kStageRows = 16;  // a batched pass's rows (dec::kPassMax)
 constexpr int kSplits = 32;   // key slices of the attention
 constexpr int kTopParts = 64; // slices of the vocabulary in the first top-k pass
 
@@ -947,8 +948,8 @@ bool Dflash::bind(uint32_t embd_type, const void* embd, uint32_t head_type, cons
         return false;
     }
     I.conf_h = reinterpret_cast<float*>(I.res_h + 8);
-    // stage 0: 8 rows of fc's input
-    if (cudaMalloc(reinterpret_cast<void**>(&I.stage0), R * FC * sizeof(__nv_bfloat16)) != cudaSuccess) {
+    // stage 0: fc's input for the widest pass's rows
+    if (cudaMalloc(reinterpret_cast<void**>(&I.stage0), kStageRows * FC * sizeof(__nv_bfloat16)) != cudaSuccess) {
         cudaGetLastError();
         I.stage0 = nullptr;
         return false;

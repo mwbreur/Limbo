@@ -26,8 +26,11 @@ struct InkBackend::St {
     std::unique_ptr<InkGpu> gpu;
     std::unique_ptr<InkDraft> draft;
     int draft_k = 3;
+    int dyn_k = 3;           // adaptive draft cap in [1, draft_k]
+    int cooldown = 0;        // plain-decode steps before probing speculation again
+    double ema_acc = 1.0;    // EMA of accepted drafts per cycle
     float min_conf = 0.7f;   // measured best of 0.3 / 0.5 / 0.7 / 0.85 on code and prose (k 3)
-    long cycles = 0, drafted = 0, accepted = 0;
+    long cycles = 0, drafted = 0, accepted = 0, skipped = 0;
     double ms_draft = 0, ms_verify = 0;
     float* logits = nullptr;  // pinned, n_vocab floats
     float* rows = nullptr;    // pinned, kRows x n_vocab: a sampling request's checked rows
@@ -96,6 +99,7 @@ std::unique_ptr<InkBackend> InkBackend::open(const std::vector<std::string>& sha
         gpu->set_capture(true, d->visits());
         b->st_->draft = std::move(d);
         b->st_->draft_k = std::max(1, std::min(draft_k, 7));
+        b->st_->dyn_k = b->st_->draft_k;
         if (const char* c = std::getenv("LIMBO_INK_DRAFT_CONF")) b->st_->min_conf = float(std::atof(c));
     }
     b->st_->gpu = std::move(gpu);
@@ -115,6 +119,9 @@ int InkBackend::n_ctx() const { return st_->gpu->n_ctx(); }
 void InkBackend::reset() {
     st_->gpu->reset();
     if (st_->draft) st_->draft->reset();
+    st_->dyn_k = st_->draft_k;
+    st_->cooldown = 0;
+    st_->ema_acc = 1.0;
 }
 void InkBackend::sync() { st_->gpu->sync(); }
 
@@ -157,7 +164,12 @@ bool InkBackend::spec_ready() const { return st_->draft != nullptr; }
 // keep the agreeing prefix plus the target's own next token. Sampling requests take the plain path.
 int InkBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& pick, int32_t* out) {
     St& S = *st_;
-    const int k = std::min({S.draft_k, max_out - 1, S.gpu->n_ctx() - pos - 1, InkGpu::kRows - 1});
+    if (S.draft && S.cooldown > 0) {
+        --S.cooldown;
+        ++S.skipped;
+        return Backend::decode_spec(fed, pos, max_out, pick, out);
+    }
+    const int k = std::min({S.dyn_k, S.draft_k, max_out - 1, S.gpu->n_ctx() - pos - 1, InkGpu::kRows - 1});
     int32_t d[8] = {}, g[8] = {}, toks[8] = {};
     float conf[8] = {};
     const auto t0 = std::chrono::steady_clock::now();
@@ -173,7 +185,13 @@ int InkBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     while (keep < nd && conf[keep] >= S.min_conf) ++keep;
     nd = keep;
     const auto t1 = std::chrono::steady_clock::now();
-    if (nd < 1) return Backend::decode_spec(fed, pos, max_out, pick, out);
+    if (nd < 1) {
+        if (can) {
+            S.ema_acc *= 0.8;
+            if (S.ema_acc < 0.25) S.cooldown = 4;
+        }
+        return Backend::decode_spec(fed, pos, max_out, pick, out);
+    }
     toks[0] = fed;
     for (int i = 0; i < nd; ++i) toks[i + 1] = d[i];
     if (!S.gpu->verify(toks, nd + 1, pos, g, pick.greedy ? nullptr : S.rows))
@@ -203,6 +221,16 @@ int InkBackend::decode_spec(int32_t fed, int pos, int max_out, const SpecPick& p
     ++S.cycles;
     S.drafted += nd;
     S.accepted += j;
+    // Track the accepted fraction, not the raw accepted-token count: draft caps vary over time.
+    S.ema_acc = 0.8 * S.ema_acc + 0.2 * (double(j) / double(nd));
+    if (j == 0 && S.ema_acc < 0.25) {
+        S.cooldown = 4;
+        S.dyn_k = std::max(1, S.dyn_k - 1);
+    } else if (j == nd && nd == S.dyn_k && S.dyn_k < S.draft_k) {
+        S.dyn_k = std::min(S.draft_k, S.dyn_k + 1);
+    } else if (S.ema_acc < 0.5 && S.dyn_k > 1) {
+        S.dyn_k = std::max(1, S.dyn_k - 1);
+    }
     return n;
 }
 
@@ -210,8 +238,9 @@ std::string InkBackend::spec_stats() const {
     const St& S = *st_;
     if (!S.draft || S.cycles == 0) return {};
     char b[160];
-    std::snprintf(b, sizeof b, "dspark %ld cycles, %ld/%ld drafts kept (%.0f%%), %.2f tokens a cycle, draft %.1f ms verify %.1f ms",
-                  S.cycles, S.accepted, S.drafted, S.drafted ? 100.0 * double(S.accepted) / double(S.drafted) : 0.0,
+    std::snprintf(b, sizeof b, "dspark %ld cycles (%ld gated), %ld/%ld drafts kept (%.0f%%), %.2f tok/cyc, draft %.1f ms verify %.1f ms",
+                  S.cycles, S.skipped, S.accepted, S.drafted,
+                  S.drafted ? 100.0 * double(S.accepted) / double(S.drafted) : 0.0,
                   double(S.accepted + S.cycles) / double(S.cycles), S.ms_draft / double(S.cycles),
                   S.ms_verify / double(S.cycles));
     return b;

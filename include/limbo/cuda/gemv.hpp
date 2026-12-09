@@ -67,6 +67,10 @@ bool gemv_narrow(uint32_t type, const void* W, const float* x, int x_stride, flo
 bool gemv_cols(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
                bool accumulate, cudaStream_t s);
 
+// gemv_cols for any number of columns: 16 at a time where the fragment kernel takes the product, else 8.
+bool gemv_many(uint32_t type, const void* W, const float* x, int x_stride, float* y, int y_stride, int n_out, int n_in, int C,
+               bool accumulate, cudaStream_t s);
+
 // The MoE form: a stack of experts, each n_out rows of n_in elements, expert_bytes apart. For slot e in
 // [0, n_sel): y[e * n_out + r] = Wexp[ids[e]][r, :] . (x + e * x_stride). x_stride 0 shares one input
 // across the slots (gate, up), n_in gives each its own (down). ids is device memory, so the router's

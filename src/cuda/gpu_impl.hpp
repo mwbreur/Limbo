@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "limbo/cpu_lane.hpp"
+#include "dec_ops.hpp"
 #include "limbo/cuda/dflash.hpp"
 #include "limbo/cuda/gemm.hpp"
 #include "limbo/cuda/gemv.hpp"
@@ -188,11 +189,26 @@ struct Gpu::Impl {
         // seqlocked (tag = row << 1 | busy), 4-way probed, overwritten when full. LIMBO_Q4E_PLE_CACHE_MB, 0 = off.
         struct PleSlot {
             std::atomic<uint64_t> tag{~uint64_t(0)};
-            uint8_t row[96];
+            uint8_t row[136];  // a Q8_0 row of 128, the widest the tables ship
         };
         std::unique_ptr<PleSlot[]> ple_cache;
         uint64_t ple_mask = 0;
         std::atomic<uint64_t> ple_hits{0}, ple_miss{0};
+        // The read-ahead of a prompt's rows (Gpu::prompt_ahead): `claim` is where the passes' own readers have got to.
+        struct PleAhead {
+            std::vector<std::thread> th;
+            std::vector<int32_t> tok;  // the prompt, by position
+            std::atomic<int> claim{0};
+            std::atomic<int> busy{0};  // a pass's own readers still at work: they get the drive first
+            std::atomic<bool> stop{false};
+            void join() {
+                stop.store(true, std::memory_order_relaxed);
+                for (std::thread& t : th)
+                    if (t.joinable()) t.join();
+                th.clear();
+                stop.store(false, std::memory_order_relaxed);
+            }
+        } ple_ahead;
         int idx_kpool = 0, idx_top_k = 0;  // the sparse selection's block size and budget
         int idx_heads = 4;                 // the indexer's query heads (of 128)
         // Scratch, one allocation carved at open.
@@ -227,6 +243,9 @@ struct Gpu::Impl {
             std::vector<int32_t> ram_expert_of;
             std::vector<uint8_t> ram_ready;    // published by the filler once the bytes are in
             std::vector<uint8_t> ram_pending;  // a promotion is reading it: not evictable (the lane may still read it)
+            // the epoch that last took the slot as a miss's source: not evictable within it (the lane reads it after every row of
+            // the window has been admitted)
+            std::vector<uint32_t> ram_stamp;
             std::vector<uint8_t*> ram_ptr;     // [ram_slots + 1] slot -> its bytes (slots trade buffers with the spare)
             int ram_spare = -1;                // the free buffer a promotion's victim is copied down into
             std::vector<uint32_t> stamp;       // [n_slots] the admission epoch that last read the slot
@@ -270,7 +289,7 @@ struct Gpu::Impl {
         // the feeder (the step thread) admits, runs the lane, writes ctl and the lane's outputs and raises done[l] = seq;
         // the device's wait copies ctl and the layer goes on. The host never syncs inside a step.
         // bell/done: 2 * layer + group; pred: the layer whose experts a prediction names
-        static constexpr int kBell = 0, kDone = 128, kPle = 256, kAbort = 258, kErr = 259, kPred = 260, kFlags = 388;
+        static constexpr int kBell = 0, kDone = 128, kPle = 256, kAbort = 258, kErr = 259, kPred = 260, kErrAt = 388, kFlags = 389;
         uint32_t* flag_h = nullptr;   // mapped [kFlags]
         uint32_t* flag_d = nullptr;
         Q4eCtl* ctl_h[2] = {};        // mapped, one a window group
@@ -280,6 +299,8 @@ struct Gpu::Impl {
                                       // the dense half costs a group nearly what it costs the window, measured w3 73 vs 65.6 ms)
         uint32_t* d_seq = nullptr;    // device: the running MoE call's sequence number
         uint32_t seq = 0;
+        bool dry = false;             // a warm-up pass: every wait of it lets go at once
+        bool resident = false;        // this pass has every expert on the card: no doorbell, no wait, no host service
         float* emb_h[2] = {nullptr, nullptr};    // mapped PLE rows, by seq parity
         float* emb_hd[2] = {nullptr, nullptr};
         uint64_t slab_bytes = 0, ram_bytes = 0, cache_hits = 0, cache_lookups = 0;
@@ -353,6 +374,10 @@ struct Gpu::Impl {
     // read once for all of them, the delta-net state advanced only by commit(). Its own workspace, so a window
     // can never change what a single token does.
     static constexpr int kQ4eRows = 8;
+    // The rows of a batched step (one token of each of up to kQ4eBatch slots, step_q4e_batch). The window workspace holds
+    // row_cap rows: kQ4eRows, or the slot count when that is more.
+    static constexpr int kQ4eBatch = 32;
+    int row_cap = kQ4eRows;
     // The (row, used) pairs one window's MoE can carry: a row's selected experts, for every row of the window.
     static constexpr int kQ4ePairs = kQ4eRows * 32;
     struct Q4eRows {
@@ -363,6 +388,9 @@ struct Gpu::Impl {
         int pending = 0;   // the length of the last write_back = false window, what commit() may take a prefix of
         int pos0 = 0;      // its first position
         int last_T = 0;    // the rows of the last window (or 1: a plain row) whose residuals st holds
+        struct Run { int slot, r0, n, pos; };  // a batch's rows of one slot: what commit_q4e_runs replays
+        Run runs[32];
+        int n_runs = 0;
         float *st = nullptr, *xn = nullptr, *lo = nullptr, *gate = nullptr, *mixed = nullptr, *inj = nullptr,
               *out = nullptr, *x = nullptr, *emb = nullptr, *pkey = nullptr, *pval = nullptr, *pgated = nullptr, *pnrm = nullptr,
               *pconv = nullptr, *phist = nullptr;
@@ -402,11 +430,18 @@ struct Gpu::Impl {
         float* dn_hd = nullptr;
         int32_t* d_pair = nullptr;
         int32_t* d_am = nullptr;       // device [T]: the rows' greedy tokens, the argmax's staging
+        void* d_runs = nullptr;        // device ops::RunState [n_layer_main + 1][kQ4eBatch]: a batch's per-layer state pointers
     } qrw;
     bool step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write_back);
+    bool q4e_resident() const;
+    void q4e_group_runs(int r0, int n, int* k0, int* nk) const;
+    bool q4e_run_table(const int* keep);
+    bool step_q4e_batch(const int* seq, const int32_t* tokens, const int* pos, const int* rows, int n_runs);
+    bool commit_q4e_runs(const int* keep);
     bool launch_q4e_commit(int n);
     bool ensure_q4e_rows();
-    void q4e_ple_rows(int32_t token, int pos, float* emb, bool ahead = true);   // ahead: a readahead per row (one caller)
+    // ahead: a readahead per row (one caller); hist: the token window to hash (null: the live slot's)
+    void q4e_ple_rows(int32_t token, int pos, float* emb, bool ahead = true, const int32_t* hist = nullptr);
     bool q4e_hc_read(const Layer::Hc& m, const float* st);
     bool q4e_hc_read_rows(const Layer::Hc& m, const float* st, int T, int r0 = 0);
     bool q4e_gdn(int l, const float* mixed, float* out);
@@ -421,8 +456,9 @@ struct Gpu::Impl {
         std::vector<void*> allocs;
     } qsa;
     int qsa_pos = 0;   // the decode step's position (host), for the selection's grid
-    // The prompt pass (src/cuda/gpu_q4e_pf.cu): a piece of up to kQ4ePfMax tokens, layer-major, micro-batches of kQ4eMb.
-    static constexpr int kQ4ePfMax = 4096, kQ4eMb = 512, kQsaG = 64, kSplitK = 8;
+    // The prompt pass (src/cuda/gpu_q4e_pf.cu): a piece of up to kQ4ePfMax tokens, layer-major, micro-batches of kQ4eMb. The
+    // FFN half carries no state, so it runs kQ4eFfn at a time: an expert's weights are read once per tile of tokens it gets.
+    static constexpr int kQ4ePfMax = 4096, kQ4eMb = 512, kQ4eFfn = 2048, kQsaG = 64, kSplitK = 8;
     struct Q4ePf {
         bool ready = false, failed = false;
         size_t qelems = 0;   // activations the quantiser's scratch (xq, xs, xsum) holds in one product
@@ -532,7 +568,8 @@ struct Gpu::Impl {
     bool q4e_moe_serve(int l);
     bool q4e_rows_submit(int l, int r0, int n, int g, bool last);
     bool q4e_rows_finish(int l, int g, bool last);
-    bool q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, bool write_back, bool split, int pb);
+    // seq: null for a window (the rows are consecutive positions of the live slot), else every row's slot, at pos[row]
+    bool q4e_rows_front(int l, int r0, int n, int g, int T, int pos0, bool write_back, bool split, int pb, bool batched = false);
     bool q4e_rows_back(int l, int r0, int n, int g);
     int32_t q4e_ram_fill(int l, int32_t e, const int32_t* held, int nheld);
 
@@ -637,6 +674,13 @@ struct Gpu::Impl {
               *logits = nullptr, *qkv_k = nullptr, *cv_k = nullptr, *qkn_k = nullptr, *al_k = nullptr, *be_k = nullptr;
         float* attn_scr = nullptr;  // the split flash-decode's partials for kMaxRows rows (the decode step's attn_scr holds one)
         int32_t *ids = nullptr, *d_args = nullptr, *d_am = nullptr, *pin = nullptr;  // d_args = {pos0, tokens...}
+        void* d_runs = nullptr;                       // ops::RunState, one row of row_cap runs per delta-net layer
+        int32_t *d_bpos = nullptr, *bpin = nullptr;   // a batched step: each run's first position, its pinned ring
+        struct Run {
+            int slot, r0, n, pos;  // n consecutive rows of a slot, rows r0.. of the pass, the first at pos
+        };
+        Run runs[dec::kPassMax] = {};
+        int n_runs = 0;  // of the last batched pass, until commit_runs
         cudaGraphExec_t gx[40] = {};  // the live slot's graphs (select_slot swaps them with the slot's own)
         int warm[40] = {};
         Rows() = default;
@@ -646,6 +690,7 @@ struct Gpu::Impl {
             for (cudaGraphExec_t& g : gx)
                 if (g) cudaGraphExecDestroy(g);
             if (pin) cudaFreeHost(pin);
+            if (bpin) cudaFreeHost(bpin);
         }
     } rw;
     // The K/V pool (docs/paged-kv.md): per full-attention layer the planes of `pool_pages` pages, shared by every slot. Q8 / Q4: code
@@ -678,9 +723,13 @@ struct Gpu::Impl {
     cudaEvent_t pt_ev[kPtRing] = {};
     int pt_ring = 0;
     bool ensure_rows();
-    bool launch_rows(int T, bool write_back);
+    bool launch_rows(int T, bool write_back, bool batched = false);  // batched: rw.runs says whose rows these are
+    bool step_rows_runs(const int* seq, const int32_t* tokens, const int* pos, const int* rows, int n_runs);
+    bool rows_run_table(const int* keep);
+    bool commit_rows_runs(const int* keep);
     bool launch_commit(int n);
-    bool launch_mtp(int T, bool h_from_mtp);
+    bool launch_mtp(int T, bool h_from_mtp, int h_row = 0);  // h from rows h_row.. of the rows workspace
+    void mtp_slot_kv();
     bool rows_exec(int slot, int T, bool flag, int mode);  // mode 0: the window, 1: the commit, 2: the MTP pass
 
     // The model's own next-token head (the MTP block, blk.<mtp_layer>.nextn.*): uploaded by mtp_load(), with its own K/V cache.
@@ -696,6 +745,7 @@ struct Gpu::Impl {
         // position differences only), with its own V pitch.
         int cap = 0, vpitch = 0;
         __half *kc = nullptr, *vc = nullptr;
+        std::vector<std::pair<__half*, __half*>> per;  // each slot's K/V; select() points kc / vc at one
         float *x = nullptr, *cat = nullptr, *xn = nullptr, *qfull = nullptr, *kbuf = nullptr, *vbuf = nullptr, *qbuf = nullptr,
               *attn = nullptr, *rlog = nullptr, *post = nullptr, *wts = nullptr, *hbuf = nullptr, *dn = nullptr, *gs = nullptr,
               *us = nullptr, *hs = nullptr, *shared = nullptr, *sg = nullptr, *rn = nullptr, *logits = nullptr, *hout = nullptr;
@@ -730,11 +780,14 @@ struct Gpu::Impl {
         // section after the layers), tok_hist is the host side of it. Both are null/empty for a model without a PLE.
         float* phist = nullptr;
         std::vector<int32_t> tok_hist;
+        // qwen4exp's sparse indexer (QsaSt::ring and pool): the keys of the positions this slot has read
+        std::vector<__half*> qring, qpool;
         cudaGraphExec_t gexec[2] = {nullptr, nullptr};
         int warm[2] = {0, 0};
         cudaGraphExec_t rgx[40] = {};
         int rwarm[40] = {};
         int32_t* d_pt = nullptr;  // the device page table: n_chunks + 1 entries, -1 = none
+        int df_from = 0;          // the live value is Impl::df_from
         void* blob = nullptr;     // the cudaMalloc behind an extra slot's state (null for slot 0: `owned` holds it)
         uint64_t bytes = 0;
     };
@@ -750,6 +803,7 @@ struct Gpu::Impl {
         State& operator=(const State&) = delete;
         ~State();
     } st;
+    bool select(int slot);  // Gpu::select_slot
     bool state_ready();  // sizes st (first call): snapshot bytes, slot 0
     void state_sizes();  // st.snap_bytes and st.slot_bytes
 };
