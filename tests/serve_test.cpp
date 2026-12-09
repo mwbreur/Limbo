@@ -723,13 +723,13 @@ int main() {
         if (limited) {
             Sock idle, excess;
             CHECK(idle.dial(limited->port()) && excess.dial(limited->port()), "http limits: two clients connect");
-            excess.send_all("GET /health HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n");
+            excess.send_all("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
             limbo::http::Server::Incoming incoming;
             CHECK(!limited->next(&incoming, 100), "http limits: excess connection is closed while the pending cap is full");
             ::close(std::exchange(idle.fd, -1));
             Sock allowed;
             CHECK(allowed.dial(limited->port()), "http limits: a new client connects after the silent client leaves");
-            allowed.send_all("GET /health HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n");
+            allowed.send_all("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
             CHECK(limited->next(&incoming, 500) && incoming.request.path == "/health",
                   "http limits: the listener accepts requests again after capacity is freed");
             if (incoming.conn) incoming.conn->respond(200, "text/plain", "ok");
@@ -1238,27 +1238,27 @@ int main() {
         {
             Sock s;
             s.dial(port);
-            s.send_all("POST /v1/chat/completions HTTP/1.1\\r\\nContent-Length: 0\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n");
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n");
             CHECK(read_response(s).status == 400, "framing: Content-Length and Transfer-Encoding together are rejected");
         }
         {
             Sock s;
             s.dial(port);
-            s.send_all("POST /v1/chat/completions HTTP/1.1\\r\\nContent-Length: 0\\r\\nContent-Length: 1\\r\\n\\r\\n");
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n");
             CHECK(read_response(s).status == 400, "framing: duplicate Content-Length headers are rejected");
         }
         {
             Sock s;
             s.dial(port);
-            s.send_all("POST /v1/chat/completions HTTP/1.1\\r\\nTransfer-Encoding: chunked\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n");
+            s.send_all("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n");
             CHECK(read_response(s).status == 400, "framing: duplicate Transfer-Encoding headers are rejected");
         }
         {
             Sock s;
             s.dial(port);
-            std::string wire = "POST /v1/chat/completions HTTP/1.1\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n";
-            for (int i = 0; i < 65; ++i) wire += "X-Trailer: a\\r\\n";
-            wire += "\\r\\n";
+            std::string wire = "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+            for (int i = 0; i < 65; ++i) wire += "X-Trailer: a\r\n";
+            wire += "\r\n";
             s.send_all(wire);
             CHECK(read_response(s).status == 400, "framing: excessive chunk trailer count is rejected");
         }
