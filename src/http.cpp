@@ -513,6 +513,27 @@ bool Server::next(Incoming* out, int timeout_ms) {
             char c;
             const ssize_t n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
             const bool dead = n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) || (n < 0 && now_ms() > silent_[i].second);
+            if (!dead) {
+                ++i;
+                continue;
+            }
+            silent_.erase(silent_.begin() + long(i));
+            ::close(fd);
+        }
+        for (int k = 0; k < 64; ++k) {
+            const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd < 0) break;
+            if (silent_.size() >= opt_.max_pending_connections) {
+                ::close(fd);
+                continue;
+            }
+            silent_.emplace_back(fd, now_ms() + opt_.header_timeout_ms);
+        }
+        for (size_t i = 0; i < silent_.size();) {
+            const int fd = silent_[i].first;
+            char c;
+            const ssize_t n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            const bool dead = n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) || (n < 0 && now_ms() > silent_[i].second);
             if (n <= 0 && !dead) {
                 ++i;
                 continue;
@@ -533,15 +554,6 @@ bool Server::next(Incoming* out, int timeout_ms) {
             out->request = std::move(req);
             out->conn = std::move(conn);
             return true;
-        }
-        for (int k = 0; k < 64; ++k) {
-            const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            if (fd < 0) break;
-            if (silent_.size() >= opt_.max_pending_connections) {
-                ::close(fd);
-                continue;
-            }
-            silent_.emplace_back(fd, now_ms() + opt_.header_timeout_ms);
         }
         const long long left = until - now_ms();
         if (left <= 0) return false;
