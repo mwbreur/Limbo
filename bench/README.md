@@ -85,6 +85,7 @@ Latest runs:
 | note | what it measured |
 |---|---|
 | [batched-2026-12-09](batched-2026-12-09.md) | several requests in one pass, guesses across requests |
+| [inkling-2026-12-09](inkling-2026-12-09.md) | Inkling-2-Mini IQ3_XXS on one card; the DSpark gate before and after |
 | [undertow-2026-12-08](undertow-2026-12-08.md) | two more models in the puzzle, nine agents at once, 20-slot batching |
 | [inception-2026-12-05](inception-2026-12-05.md) | the puzzle, 21 runs and how each ended |
 | [goat-2026-12-05](goat-2026-12-05.md) | testbench: speed, memory, cache, HumanEval for every local model of that night |
