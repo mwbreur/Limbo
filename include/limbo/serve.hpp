@@ -271,6 +271,8 @@ struct Config {
     int checkpoint_gap = 64;        // tokens: a plain message boundary closer than this to the last cut or to the end of the prompt is not
                                     // checkpointed (a cut costs a pass over the weights, ~40 ms on rung 1: it must save more than that)
     int slots = 1;                  // slots to ask the backend for: as many as fit, up to this (1: one conversation at a time)
+    size_t max_queued_requests = 64;        // complete chat requests waiting for an inference slot
+    size_t max_pending_body_bytes = 256u << 20;  // request bodies retained by active and queued jobs
     int vram_reserve_mib = 256;     // device memory left free for the desktop when slots and snapshot slots are taken
     bool speculate = true;          // decode through Backend::decode_spec when the backend has it
     std::vector<std::string> api_keys;  // --api-key (repeatable): when any is set, every endpoint but /health wants `Authorization: Bearer <key>` (401 otherwise)
