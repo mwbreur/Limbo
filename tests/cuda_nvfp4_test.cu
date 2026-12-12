@@ -75,8 +75,9 @@ int main() {
         for (int b = 0; b < n_in / 64; ++b) {
             uint8_t* block = w.data() + r * row_bytes + size_t(b) * 36;
             for (int s = 0; s < 4; ++s) {
-                // Finite normal UE4M3 values spanning several exponents and mantissas.
-                block[s] = uint8_t(0x30u + rnd() % 0x20u);
+                // Cover zero sentinels, subnormals, the smallest normal and several normal scales.
+                constexpr uint8_t scales[] = {0x00, 0x7f, 0x01, 0x07, 0x08, 0x38, 0x40, 0x4f};
+                block[s] = scales[(r + size_t(b) + size_t(s)) % (sizeof(scales) / sizeof(scales[0]))];
                 for (int j = 0; j < 8; ++j) block[4 + s * 8 + j] = uint8_t(rnd());
             }
         }
