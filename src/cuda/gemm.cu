@@ -107,7 +107,7 @@ constexpr int kXP = 256 + 16;  // pitch in bytes of an activation row of one sup
 template <uint32_t TY>
 __host__ __device__ constexpr int raw_chunks() {
     return TY == kIQ2_S ? 7 : TY == kQ6_K ? 15 : TY == kQ4_K ? 9 : TY == kQ5_K ? 11 : TY == kIQ3_XXS ? 7 : TY == kIQ2_XXS ? 5 : TY == kIQ2_XS ? 6
-         : TY == kQ2_K ? 7 : TY == kQ8_0 ? 17 : TY == kIQ4_XS ? 9 : 8;   // the super-block from an even offset in a 16-byte window (IQ2_S: 82 bytes from any offset);
+         : TY == kQ2_K ? 7 : TY == kQ8_0 ? 17 : TY == kIQ4_XS ? 9 : (TY == kMXFP4 || TY == kNVFP4) ? 9 : 8;   // the super-block from an even offset in a 16-byte window (IQ2_S: 82 bytes from any offset);
 }
 // Byte offset of the fp16 super-block scale d inside a super-block.
 template <uint32_t TY>
