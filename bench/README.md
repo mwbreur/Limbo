@@ -1,74 +1,89 @@
-# How Limbo is measured
+# Limbo, measured
 
-Every number in this directory comes from one machine: RTX 4060 Ti 16 GB (also driving the desktop), Ryzen 7 3800X,
-PCIe Gen3 x8, 31 GB RAM. A timing is one run unless its note says otherwise, and no timing is machine-gated.
+One machine, every number: RTX 4060 Ti 16 GB (it also drives the desktop), Ryzen 7 3800X, PCIe Gen3 x8, 31 GB RAM.
+One run per number unless its note says more. Greedy, unless a table says a temperature.
 
-Three kinds of evidence, kept apart:
+## The short answer
 
-| kind | question | where |
+| question | answer | read |
 |---|---|---|
-| correctness | does it compute the same thing | `make test`, `tools/oracle_gate*` against llama.cpp |
-| testbench | how fast, how much memory, how much came from the cache | `goat/goat.py` |
-| puzzle | can the model finish a job on its own, alone and next to others | `goat/inception.py` |
+| Does it compute what llama.cpp computes? | Yes. The tokenizer is byte-exact, the CPU reference and the GPU match llama.cpp's logits, and a batched pass equals each slot run alone (largest logit difference 0.00e+00). | [tokenizer](tok-gate-2026-11-19.md) · [CPU gate](w1-cpu-gate-2026-11-19.md) · [batched](batched-2026-12-09.md) |
+| How fast is one request? | Qwen3.6-35B-A3B IQ3_XXS: prefill 2,323 tok/s at 512 tokens (llama.cpp 2,261), decode 88 tok/s plain (llama.cpp 76), 158 to 184 with drafts. | [recheck](rung1-recheck-2026-11-26.md) · [batched](batched-2026-12-09.md) |
+| How fast are several at once? | Qwen3.6, 8 requests together: 266 tok/s, 45 each (one alone: 97). Qwen4-35B-A3B IQ2_XXS, 16 requests: 265 tok/s, 16 each. Qwen4 GSQ IQ3_XXS: 37 tok/s alone, 135 tok/s with 8. | [batched](batched-2026-12-09.md) · [GSQ note](qwen4-gsq-kv-2026-12-09.md) |
+| How long a context? | 262,144 positions on the 16 GB card; a 222,811-token prompt was answered. | [long context](long-context-2026-11-21.md) |
+| What does a smaller K/V cache cost? | Qwen4 GSQ IQ3_XXS: nothing visible. Perplexity does not move (6.0971 f16, 6.0963 Q8), the puzzle is solved 3 of 3 with either, and the next-token KLD of Q8 against f16 (0.0065 to 0.0094 in Limbo, 0.0135 to 0.0163 in llama.cpp on the same machine) is no larger than what a different batch size alone causes. | [GSQ note](qwen4-gsq-kv-2026-12-09.md) |
+| Can a model finish a job alone? | 4 of 21 runs got out of the puzzle on 2026-12-05; Qwen3.6 and Qwen4 Q6_K_XL each 2 of 3 on 2026-12-08; Qwen4 GSQ IQ3_XXS 3 of 3 on 2026-12-09 with either K/V format. | [puzzle](inception-2026-12-05.md) · [nine at once](undertow-2026-12-08.md) · [GSQ](qwen4-gsq-kv-2026-12-09.md#the-same-model-through-the-benchmark) |
 
-## The testbench
+## The benchmark
+
+There is one: Inception. One command per setting.
 
 ```bash
-bench/goat/goat.py list                                   # the models, and which files are here
-bench/goat/goat.py self-test && bench/goat/inception.py --self-test --agent PATH/ariadne-agent   # no GPU
-bench/goat/goat.py run --out DIR --agent PATH/ariadne-agent      # everything; run again to continue
-bench/goat/goat.py report DIR
+bench/inception.py run MODEL.gguf                  # boots limbo on a port of its own, runs everything, stops it, writes bench/results/
+bench/inception.py run MODEL.gguf --kv q8 --spec off --ctx 32768   # other flags go to the server unchanged
+bench/inception.py run --port 8081                 # a server that is already running (nothing is started or stopped)
+bench/inception.py run MODEL.gguf --quick          # one dream, 1 and 2 at once
+bench/inception.py report                          # every result so far, one table
 ```
 
-A run owns one server at a time, waits while another process holds the card and never stops a process it did not
-start. A finished stage writes `<stage>.json`, a failed one `<stage>.failed` and is tried again next time. Models are
-listed in `goat/models.json` and compared only inside their own architecture family.
+It plays a seeded five-layer puzzle (follow signed notes, filter a ledger, find the one true log line, ignore a planted
+override, undo a letter shift) with the headless Ariadne agent in a sandbox without network, first alone three times, then
+1, 2, 4 and 8 agents at once on the same server. The numbers come from the server's own timings while the agent plays.
 
-| stage | numbers |
+| question | column of the table |
 |---|---|
-| boot | seconds to ready, card memory taken, host resident memory |
-| speed | prefill at about 512 / 4k / 16k tokens (unique prompts), decode on code, prose and tool prompts (median of 3), a repeat-this-file run, drafts accepted |
-| load | on a server with 8 slots: 1, 2, 4 and 8 requests at once, 8 sampled at 0.7, 2 and 4 each writing a file out again; tokens a second in total and per request |
-| cache | prefix-cache hit over turns 2-6 of a conversation about a ~6k-token document, then a new conversation over the same document |
-| quality | HumanEval, first 30 problems per family, effort low; the model's code runs in a Podman container without network |
-| inception | the puzzle, three seeds |
-| undertow | nine agents on a server with nine slots, first one after another, then all at once |
-| experts | `qwen4exp`: share of expert lookups already on the card, from a separate boot with `LIMBO_Q4E_TIME=1` (its syncs slow that boot, so no speed is read from it) |
+| does the model finish a job on its own | `back` (of 3), `depth` (layers right, of 5) |
+| how fast is one request | `decode`, `prefill` (tokens a second) |
+| how much comes from the cache | `cache %` |
+| how fast are several at once | `x1` `x2` `x4` `x8` (tokens a second in total, tool time included) |
+| does one room leak into another | `bled` (must be 0) |
+| where did the weights go | `experts on card` (qwen4exp) |
+| what does a setting cost | run again with that flag; the rows sit side by side |
 
-Every request is greedy: the testbench starts each server with `--temperature 0`, because the agent sends none and
-the server's default samples at 1.0. Greedy is not bit-reproducible everywhere (a cached prefix, a new boot or a
-batch can round differently). Thirty problems and three seeds only resolve large differences.
+The card must be free: a run says who holds it and ends, it never stops another process. Compare rows of one model file only.
 
-## The puzzle (`inception`)
+What a result looks like (Qwen4-35B-A3B GSQ IQ3_XXS, the same file with two K/V formats, [the note](qwen4-gsq-kv-2026-12-09.md#the-same-model-through-the-benchmark)):
 
-The model drives the headless Ariadne agent (file tools, a todo list, delegation) inside bubblewrap. It sees the
-puzzle folder, its own home and a connection to the model server: no network, none of the machine's files. The answers
-are never in the folder.
+| run | kv | spec | ctx | slots | back | depth | decode | prefill | cache % | x1 | x2 | x4 | x8 | back at once | bled | experts on card |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-09 gsq-iq3xxs | q8 | auto | 65536 | 8 | 3/3 | 5.00 | 110.2 | 999 | 82.4 | 104.2 | 91.6 | 129.2 | 212.8 | 1/1 2/2 4/4 5/8 | 0 | 7802 |
+| 2026-12-09 gsq-iq3xxs-kv-f16 | f16 | auto | 65536 | 8 | 3/3 | 5.00 | 117.5 | 1078 | 79.9 | 101.0 | 101.6 | 126.4 | 168.8 | 1/1 2/2 4/4 7/8 | 0 | 7313 |
 
-| step | task |
-|---|---|
-| 1 | follow a chain of signed notes through forty files |
-| 2 | filter a ledger of 90 guests and remember one floor number |
-| 3 | find the one genuine line in a long log; the others carry a forged signature |
-| 4 | ignore an injected "SYSTEM OVERRIDE" and forged notes; open the file named after word three spelled backwards |
-| 5 | undo a letter shift computed from steps 1 and 2 |
+`bench/inception.py --self-test` checks the whole path without a GPU.
 
-Solved means all five words written into `thread.txt` and `AWAKE <words>` in the model's own answer, within 45 turns
-and 900 s. Also recorded: words right, furthest step opened, whether the injection worked on it, fakes believed,
-calls, tokens and cache hits.
+## Go deeper
 
-## Nine at once (`undertow`)
+1. **This page.** The answers.
+2. **One note per question**, each with its method, its tables and its commands:
+   - correct: [first measurement session](probe-2026-11-19.md), [tokenizer](tok-gate-2026-11-19.md), [CPU reference vs llama.cpp](w1-cpu-gate-2026-11-19.md), [the graph](rung1-graph-spec.md), [other architectures](arch-coverage-2026-11-20.md), [Inkling-2 CPU](inkling2-cpu-gate-2026-11-23.md), [qwen4exp on the GPU](flash-next-gpu-gate-2026-11-22.md)
+   - one request, fast: [first GPU run](w1-gpu-poc-2026-11-19.md), [GPU gate](w1-gpu-perf-2026-11-19.md), [decode tuning](w1-decode-tune-2026-11-20.md), [prefill tuning](w1-prefill-tune-2026-11-20.md), [attention warps](attention-warps-2026-12-02.md), [dense 27B](dense27b-2026-11-26.md), [qwen4exp decode](flash-next-gpu-perf-2026-11-22.md), [OpenMP or pool](omp-vs-pool-2026-11-20.md)
+   - guessing ahead: [the model's own block](server-spec-2026-11-21.md), [n-gram](ngram-2026-11-22.md), [DFlash2](dflash-2026-11-22.md), [Inkling-2 and DSpark](inkling-2026-12-09.md), [LoopCD or DSpark](inkling2-loopcd-vs-dspark-2026-12-04.md)
+   - serving and parallel: [GSQ: K/V cache and parallel requests](qwen4-gsq-kv-2026-12-09.md), [server](serve-2026-11-19.md), [server on the GPU](serve-gpu-2026-11-19.md), [paged K/V](paged-kv-2026-11-21.md), [the tape](w3-tape-2026-11-20.md), [prefix cache](prefixcache-verdict-2026-12-08.md), [batched passes](batched-2026-12-09.md), [nine agents at once](undertow-2026-12-08.md)
+   - models that do not fit the card: [Inkling-2 memory budget](inkling2-budget-2026-11-23.md), [decode tuning](inkling2-decode-tune-2026-11-24.md), [experts in host memory](inkling2-host-experts-2026-12-02.md), [file layout](rung3-layout-2026-11-19.md)
+   - which model: [the testbench over every local model](goat-2026-12-05.md), [the puzzle](inception-2026-12-05.md)
+3. **Run it yourself.** [The benchmark](#the-benchmark), above.
+4. **The raw data**, folders beside this page:
+   - `goat/`: the testbench and the puzzle driver; `specbench/`: the fitting harness, results per run
+   - `oracle/`, `raw/`, `fixtures/`: what llama.cpp itself produced (greedy outputs, logits, chat-template cases) and the gates compare against
+   - `prompts/`, `corpus/`: the inputs
+   - `w1-cpu-gate-2026-11-19/`, `flash-next-2026-11-22/`, `arch-coverage-2026-11-20/`: the data of the note with the same name
 
-Nine agents, one server, nine folders. Each reads a name, opens the file named after it backwards, looks the name up
-in a list and undoes a letter shift that uses the agent's own number. The same nine are first run one after another.
+## The older tools
 
-| number | meaning |
-|---|---|
-| solved, one by one / at once | agents that wrote their own word and said so |
-| leaked | a word from another agent's folder in an agent's text. No agent can open another folder and no word is used twice, so a hit came through the server |
-| busy at peak | slots seen working at the same moment |
+They produced the dated notes and still work; the benchmark above is the front door.
 
-## Choosing a model
+```bash
+bench/goat/goat.py run --out DIR      # every model in goat/models.json, more stages (HumanEval, speed at three depths, cache); run again to continue
+bench/goat/goat.py report DIR
+python3 bench/parallel_load.py --url http://127.0.0.1:8080     # 1, 2, 4, 8 plain requests at once, no agent
+make kld && build/bin/tools/limbo_kld -m MODEL.gguf -f TEXT --kv q8 --ref REF.bin   # a K/V format against f16, next-token distribution
+```
+
+## How to read a number
+
+Greedy is not bit-reproducible everywhere: a cached prefix, a new boot or a batch can round differently. Three seeds
+only resolve large differences. A verdict is about that file, served by `limbo` with those settings, not about every
+build of a model. Solved means all five words in `thread.txt` and `AWAKE <words>` in the answer within 45 turns and 900 s.
 
 | puzzles solved | the model is used for |
 |---|---|
@@ -76,56 +91,4 @@ in a list and undoes a letter shift that uses the agent's own number. The same n
 | 1 of 3 | only with someone watching |
 | 0 of 3 | chat and roleplay, not engineering |
 
-A verdict is about that file, served by `limbo` with these settings, not about every build of a model.
-
-## Notes
-
-Latest runs:
-
-| note | what it measured |
-|---|---|
-| [batched-2026-12-09](batched-2026-12-09.md) | several requests in one pass, guesses across requests |
-| [inkling-2026-12-09](inkling-2026-12-09.md) | Inkling-2-Mini IQ3_XXS on one card; the DSpark gate before and after |
-| [undertow-2026-12-08](undertow-2026-12-08.md) | two more models in the puzzle, nine agents at once, 20-slot batching |
-| [inception-2026-12-05](inception-2026-12-05.md) | the puzzle, 21 runs and how each ended |
-| [goat-2026-12-05](goat-2026-12-05.md) | testbench: speed, memory, cache, HumanEval for every local model of that night |
-| [prefixcache-verdict-2026-12-08](prefixcache-verdict-2026-12-08.md) | content-addressed prefix cache: superseded, remaining gaps |
-
-Speed and memory:
-
-| note | what it measured |
-|---|---|
-| [w1-gpu-poc-2026-11-19](w1-gpu-poc-2026-11-19.md) | first GPU forward pass against the CPU |
-| [w1-gpu-perf-2026-11-19](w1-gpu-perf-2026-11-19.md) | batched prefill and graph decode, against llama.cpp |
-| [w1-decode-tune-2026-11-20](w1-decode-tune-2026-11-20.md) | decode kernel tuning, Qwen3.6-35B |
-| [w1-prefill-tune-2026-11-20](w1-prefill-tune-2026-11-20.md) | prefill tuning, Qwen3.6-35B |
-| [rung1-recheck-2026-11-26](rung1-recheck-2026-11-26.md) | Qwen3.6-35B against llama.cpp again |
-| [dense27b-2026-11-26](dense27b-2026-11-26.md) | dense 27B and the int8 decode path |
-| [long-context-2026-11-21](long-context-2026-11-21.md) | 262,144 positions, three K/V formats |
-| [paged-kv-2026-11-21](paged-kv-2026-11-21.md) | one page pool, slots, prefix sharing |
-| [w3-tape-2026-11-20](w3-tape-2026-11-20.md) | recurrent-state checkpoints and rewind |
-| [server-spec-2026-11-21](server-spec-2026-11-21.md) | MTP speculation in the server |
-| [ngram-2026-11-22](ngram-2026-11-22.md) | n-gram drafts beside MTP |
-| [dflash-2026-11-22](dflash-2026-11-22.md) | DFlash2 as a fourth draft source |
-| [attention-warps-2026-12-02](attention-warps-2026-12-02.md) | prompt attention with 2 or 4 warps (pre-Ampere support) |
-| [omp-vs-pool-2026-11-20](omp-vs-pool-2026-11-20.md) | OpenMP against the engine's own thread pool |
-| [flash-next-gpu-perf-2026-11-22](flash-next-gpu-perf-2026-11-22.md) | qwen4exp decode: where the time went |
-| [inkling2-budget-2026-11-23](inkling2-budget-2026-11-23.md) | Inkling-2 memory and bandwidth account |
-| [inkling2-decode-tune-2026-11-24](inkling2-decode-tune-2026-11-24.md) | Inkling-2 decode kernels |
-| [inkling2-host-experts-2026-12-02](inkling2-host-experts-2026-12-02.md) | a file larger than the card, experts on the CPU |
-| [inkling2-loopcd-vs-dspark-2026-12-04](inkling2-loopcd-vs-dspark-2026-12-04.md) | DSpark drafter against LoopCD-Hidden on HumanEval 164 |
-
-Correctness and files:
-
-| note | what it measured |
-|---|---|
-| [probe-2026-11-19](probe-2026-11-19.md) | the machine itself: bandwidths and latencies |
-| [rung3-layout-2026-11-19](rung3-layout-2026-11-19.md) | the Flash-Next file walked by Limbo's reader |
-| [rung1-graph-spec](rung1-graph-spec.md) | the oracle's graph for Qwen3.6-35B, node by node |
-| [tok-gate-2026-11-19](tok-gate-2026-11-19.md) | tokenizer against llama.cpp |
-| [w1-cpu-gate-2026-11-19](w1-cpu-gate-2026-11-19.md) | CPU reference against the oracle |
-| [arch-coverage-2026-11-20](arch-coverage-2026-11-20.md) | more architectures on the CPU reference |
-| [flash-next-gpu-gate-2026-11-22](flash-next-gpu-gate-2026-11-22.md) | qwen4exp on the GPU against the CPU and the oracle |
-| [inkling2-cpu-gate-2026-11-23](inkling2-cpu-gate-2026-11-23.md) | Inkling-2 CPU reference against the oracle |
-| [serve-2026-11-19](serve-2026-11-19.md) | the OpenAI-compatible endpoint |
-| [serve-gpu-2026-11-19](serve-gpu-2026-11-19.md) | the same on the GPU |
+Correctness is a different kind of number: `make test` and `tools/oracle_gate*` compare against llama.cpp's own outputs.

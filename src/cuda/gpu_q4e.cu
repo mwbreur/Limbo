@@ -2557,6 +2557,8 @@ bool Gpu::step_batch(const int* seq, const int32_t* tokens, const int* pos, int 
 // Rows a pass may fill with guesses. With the lane on, two groups of 16 cut between runs of up to 8 rows: 25 always cuts.
 int Gpu::runs_max() const { return p_->q4e && !p_->q4e_resident() ? std::min(batch_max(), 2 * cpu::kMaxRows - Impl::kQ4eRows + 1) : batch_max(); }
 
+bool Gpu::experts_stream() const { return p_->q4e && !p_->q4e_resident(); }
+
 bool Gpu::runs_ok() const { return p_->q4e ? p_->qrw.ready : p_->rw.ready; }
 
 bool Gpu::step_runs(const int* seq, const int32_t* tokens, const int* pos, const int* rows, int n_runs) {

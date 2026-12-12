@@ -309,6 +309,7 @@ public:
     // window to check: its K/V is written, its recurrent state not before commit_runs takes its first keep[k] rows (1..rows[k]).
     // batch_argmax / batch_logits count rows across the runs. Every step_runs that returned true is followed by commit_runs.
     int runs_max() const;   // rows a pass may take when some are guesses
+    bool experts_stream() const;   // qwen4exp with experts that are not all on the card: every pass reads some over the bus
     bool runs_ok() const;
     bool step_runs(const int* seq, const int32_t* tokens, const int* pos, const int* rows, int n_runs);
     bool commit_runs(const int* keep);

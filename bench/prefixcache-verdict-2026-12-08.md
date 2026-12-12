@@ -1,5 +1,8 @@
 # C verdict — content-addressed prefix cache: SUPERSEDED by bands, residual gaps quantified (2026-12-08)
 
+> Since 2026-12-09 the GPU server defaults to `--slots auto` and answers its slots at once (see [batched-2026-12-09.md](batched-2026-12-09.md)):
+> "the default of one slot" and "served one at a time" below describe 2026-12-08.
+
 The handbrake list ranked "C: content-addressed prefix cache on kvpool (hash/refcount/LRU)" third.
 After reading the pool (include/limbo/kvpool.hpp, src/kvpool.cpp), the routing (src/serve.cpp
 route/route_admit/plan_reuse/find_lender/adopt) and the pool doc (docs/paged-kv.md), the call is

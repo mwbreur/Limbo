@@ -185,8 +185,9 @@ struct SnapFake : Fake {
     };
     std::vector<St> home;
     std::vector<Slot> snaps;
-    int cur = 0, n_slots_max = 2, slots_max = 4, min_piece = 1;
+    int cur = 0, n_slots_max = 2, slots_max = 4, min_piece = 1, cut_min = 64;
     int n_snapshot = 0, n_restore = 0, n_slot_calls = 0;
+    int cut_min_tokens() const override { return cut_min; }
     bool fail_restore = false;
     std::vector<int> pieces;  // the length of every prefill() call
 
@@ -2070,6 +2071,59 @@ int main() {
             stop2 = true;
             th2.join();
         }
+    }
+
+    // ---- where cuts are dear, a checkpoint lands on a whole number of chunks: one pass reads the prompt, no pass of its own ----
+    {
+        auto short_calls = [&](int cut_min, int* calls) {
+            SnapFake sf(int(mv.v.tokens.size()), mv.im_end);
+            sf.chunk = 32;
+            sf.min_piece = 8;
+            sf.cut_min = cut_min;
+            serve::Config c2 = cfg;
+            c2.checkpoints = 16;
+            c2.checkpoint_gap = 0;  // the backend's own figure
+            serve::Service s2(sf, tokenizer, *renderer, c2);
+            auto server2 = limbo::http::Server::listen("127.0.0.1", 0, &err, so);
+            int shorts = -1;
+            if (server2) {
+                std::atomic<bool> stop2{false};
+                const int port2 = server2->port();
+                std::thread th2([&] { server2->run([&](const limbo::http::Request& rq, limbo::http::Conn& c) { s2.handle(rq, c); }, stop2); });
+                std::string msgs = R"({"role":"system","content":"You are a careful assistant with a rather long system prompt."})";
+                for (int t = 0; t < 4; ++t)
+                    msgs += R"(,{"role":"user","content":"Please look at the next file for me and tell me what it does, step by step."},)"
+                            R"({"role":"assistant","content":"Of course, the file reads its input, splits it into lines and counts the words in each."})";
+                msgs += R"(,{"role":"user","content":"And now the last one, please, the same way as the others before it."})";
+                Value b = json("{\"messages\":[" + msgs + R"(],"max_tokens":50,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}})");
+                sf.script = enc("Fine.");
+                {
+                    serve::ChatRequest cr;
+                    serve::Prompt p;
+                    std::string e;
+                    s2.parse_request(b, &cr, &e);
+                    s2.build_prompt(cr, &p, &e);
+                    sf.gen_from = int(p.tokens.size());
+                }
+                const Resp r = request(port2, "POST", "/v1/chat/completions", json_str(b));
+                if (r.status == 200) {
+                    shorts = 0;
+                    for (int n : sf.pieces)
+                        if (n < 32) ++shorts;
+                }
+                *calls = int(sf.pieces.size());
+                stop2 = true;
+                th2.join();
+            }
+            return shorts;
+        };
+        int calls_dear = 0, calls_cheap = 0;
+        const int dear = short_calls(32, &calls_dear), cheap = short_calls(1, &calls_cheap);
+        CHECK(dear >= 0 && cheap >= 0, "chunk-aligned cuts: both requests are served");
+        // short calls can only come from the exact cuts (the end of the opening, the user turn) and the end of the prompt
+        CHECK(dear <= 3, "chunk-aligned cuts: where cuts are dear, only the exact cuts and the end leave a call shorter than a chunk");
+        CHECK(cheap > dear, "chunk-aligned cuts: with cheap cuts a piece per message boundary is read (the control)");
+        CHECK(calls_dear < calls_cheap, "chunk-aligned cuts: and the same prompt is read in fewer passes");
     }
 
     // ---- speculation in the server loop: a backend that returns 1..3 tokens a call ----

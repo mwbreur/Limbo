@@ -1,0 +1,59 @@
+{
+ "benchmark": "inception/1",
+ "date": "2026-12-09",
+ "name": "gsq-iq3xxs-kv-f16-x8-seed2",
+ "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+ "kv": "f16",
+ "spec": "auto",
+ "flags": [
+  "--kv",
+  "f16"
+ ],
+ "ctx": 65536,
+ "slots": 8,
+ "effort": "low",
+ "seeds": [
+  1
+ ],
+ "ladder": [
+  8
+ ],
+ "server": {
+  "ready_s": 28.0,
+  "kv": "f16",
+  "experts_on_card": 7236,
+  "experts_in_host_ram": 3004,
+  "drafts_kept_pct": 84.2
+ },
+ "alone": {
+  "dreams": 1,
+  "back": 1,
+  "mean_depth": 5.0,
+  "lured": 0,
+  "projections_believed": 0,
+  "calls": 18,
+  "generated": 2439,
+  "prompt_tokens": 145619,
+  "decode_tps": 120.6,
+  "prefill_tps": 1022.2,
+  "cache_hit_pct": 83.5,
+  "minutes": 0.7,
+  "verdicts": [
+   "escaped"
+  ]
+ },
+ "together": [
+  {
+   "n": 8,
+   "back": 8,
+   "kick": true,
+   "bled": 0,
+   "tok_s": 109.7,
+   "per_stream_tps": 19.1,
+   "decode_tps_total": 152.8,
+   "cache_hit_pct": 85.1,
+   "slots_peak": 8,
+   "wall_s": 165.6
+  }
+ ]
+}

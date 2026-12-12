@@ -85,6 +85,8 @@ public:
     // Gpu::prefill() reads a piece shorter than 8 tokens token by token (the batched path starts at 8), which is
     // slower per token and rounds differently.
     int prefill_batch_min() const override { return 8; }
+    // Experts that stream make every pass cost seconds: a cut for a checkpoint must leave a whole chunk.
+    int cut_min_tokens() const override { return gpu_->experts_stream() ? std::max(64, gpu_->prefill_chunk()) : 64; }
     int set_slots(int want) override {
         const int n = gpu_->set_slots(want, reserve_);
         if (spec_.ngram) ng_.resize(n);

@@ -1,11 +1,12 @@
 # Paged, shared K/V: one pool, slots, a host tier (plan of record, 2026-11-21)
 
-## The operator's ruling (2026-11-21, binding; it overrides anything below that says otherwise)
+## The ruling of 2026-11-21 (history: since 2026-12-09 `--slots`, `--kv`, `--ctx` and `--spec` all default to `auto`)
 
 1. Contexts above about 64-90k are a luxury Ariadne does not need: its TAPE (retrieval-first context management) keeps prompts
    short. The **device pool is the design**. Nothing for the host tier or YaRN beyond the seams (a page-id range for host pages,
    a per-chunk owner flag).
-2. Default is **one slot**. Ariadne runs `--slots 2`: slot 1 main, slot 0 sidekick, and the sidekick does nothing but prewarm
+2. Default was **one slot**; since 2026-12-09 the GPU server's default is `--slots auto` (as many as fit, up to eight). Ariadne
+   sets `--slots 2` itself: slot 1 main, slot 0 sidekick, and the sidekick does nothing but prewarm
    (it reads the main's NEXT prompt prefix in the background). Prefix sharing therefore works in both directions, and the
    important one is **main <- sidekick**: when the main's request arrives with a prompt the sidekick already read, the main adopts
    the sidekick's pages and its checkpoint (zero copy: refcount; the recurrent snapshot is copied into the main's state) and
@@ -15,7 +16,7 @@
    cached ~= 30k, its prefill reads only the tail, the pool holds about one copy.
 
 The operator's requirements (2026-11-21):
-- Limbo's default is **one slot**.
+- Limbo's default is `--slots auto`: as many conversations as fit, up to eight (until 2026-12-09 it was one).
 - For Ariadne: **main + sidekick share one K/V pool** (unified, as llama.cpp `-kvu`): one capacity for both, and the sidekick's
   prompt reuses the main's prefix pages instead of holding a second copy.
 - **"Does not fit" is not an answer.** What the card cannot hold lives in host RAM (the adaptive-KV-streaming idea of the
@@ -52,7 +53,7 @@ The operator's requirements (2026-11-21):
 
 ## 3. Slots
 
-- `--slots N`, default **1**. `--slots 2` = Ariadne: main (slot 1) + sidekick (slot 0) in one pool. A slot = its page table +
+- `--slots auto|N`, default **auto** (the GPU server; `serve::Config` itself defaults to 1). `--slots 2` = Ariadne: main (slot 1) + sidekick (slot 0) in one pool. A slot = its page table +
   its recurrent state (today's "home") + its captured graphs.
 - llama-server's endpoints, because Ariadne speaks them (`src/context/endpoint.cpp` in the ariadne tree):
   `GET /props` (n_ctx, total_slots, model), `GET /slots` (`[{id, n_prompt_tokens, n_past, is_processing}]`),
@@ -60,12 +61,12 @@ The operator's requirements (2026-11-21):
   Body field `band` (integer ≥ 0, 0 = unclaimed): a sticky slot home. Requests that name the same band keep choosing the
   slot already home to it whenever it can reuse something of their prompt beyond the opening, and take a cold unclaimed slot
   rather than overwrite another band's home for nothing. `id_slot` and the session header win over a band. This is routing
-  only; with one slot (the default) `band` changes nothing.
+  only; with one slot `band` changes nothing.
 - Prefix sharing: a request for slot s whose prompt shares a prefix with slot t's tape up to position q takes t's latest
   checkpoint at c <= q, copies its recurrent snapshot into s's state, points s's page table at t's pages for the chunks below
   `c / 256` (refcount + 1), copies the page holding c when c is not page-aligned, and reads the prompt from c.
 - Concurrency (`Service::serve`): every slot can hold a running request. One scheduler thread drives a coroutine per request.
-  Decode steps of all of them run as one batch (qwen4exp; other models step in turn). Prompts are read a piece at a time, one
+  Decode steps of all of them run as one batch on the GPU backend (`GpuBackend::forward_batch`); a backend without slots (Inkling-2's) holds one conversation. Prompts are read a piece at a time, one
   piece per round, so answers in flight keep moving; behind a long read, decoding gets as long as the piece took. A request
   waits in arrival order when no slot or no pool room is free, and one whose long opening another request is still reading
   waits for it and adopts it. A pool that runs out mid-answer ends that answer with `length`.

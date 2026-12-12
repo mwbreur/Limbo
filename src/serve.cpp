@@ -1840,25 +1840,35 @@ Task Service::run(Job& j) {
         if (n_snaps_ > 0 && boundary_tok_ >= 0) {
             const Value* lm = cr.messages.is_list() && !cr.messages.list().empty() ? &cr.messages.list().back() : nullptr;
             const bool user_turn = lm && lm->get_str("role") == "user";
-            const size_t min_piece = size_t(std::max({1, be_.prefill_batch_min(), cfg_.checkpoint_gap}));
+            const size_t min_piece = size_t(std::max({1, be_.prefill_batch_min(), cfg_.checkpoint_gap > 0 ? cfg_.checkpoint_gap : be_.cut_min_tokens()}));
             std::vector<size_t> bounds;
             for (size_t b = 1; b <= last; ++b)
                 if (pr.tokens[b] == boundary_tok_) bounds.push_back(b);
+            // Where cuts are dear (experts that stream), a plain cut lands on a whole number of chunks past the last one: the pass
+            // that reads the chunk ends there anyway, so the checkpoint is a copy of state that exists, not a pass of its own.
+            const size_t cq = size_t(std::max(1, be_.prefill_chunk()));
+            const bool by_chunks = cq > 1 && min_piece >= cq;
             size_t prev = keep;
             for (size_t k = 0; k < bounds.size(); ++k) {
                 const size_t b = bounds[k];
                 if (b < keep) continue;
                 const Kind kind = user_turn && k + 1 == bounds.size() ? Kind::Head : b == j.opening ? Kind::Root : Kind::Plain;
-                if (b != keep) {
+                size_t at = b;
+                if (kind == Kind::Plain && by_chunks && b != keep) {
+                    const size_t whole = (b - prev) / cq;
+                    if (whole == 0) continue;
+                    at = prev + whole * cq;
+                }
+                if (at != keep) {
                     // The user turn's own checkpoint only needs the piece before it to be a batch; the others need both sides.
                     const size_t before = kind == Kind::Head ? size_t(std::max(1, be_.prefill_batch_min())) : min_piece;
                     // the end of the opening is what other conversations adopt: it only needs a batch after it too
                     const size_t after = kind == Kind::Head ? 0 : kind == Kind::Root ? size_t(std::max(1, be_.prefill_batch_min())) : min_piece;
-                    if (b - prev < before || last - b < after) continue;
+                    if (at - prev < before || last - at < after) continue;
                 }
-                cuts.push_back(b);
+                cuts.push_back(at);
                 cut_kind.push_back(kind);
-                prev = b;
+                prev = at;
             }
         }
 
@@ -2146,6 +2156,7 @@ Task Service::run(Job& j) {
 // ---- the server's main ----------------------------------------------------------------------------
 
 namespace {
+constexpr int kAutoSlots = 8;  // --slots auto, and the GPU default: as many as fit, up to this
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop.store(true); }
@@ -2156,8 +2167,8 @@ void usage(const MainSpec& spec) {
                  "                   [--model-name NAME] [--max-tokens N (0: to the context end)] [--temperature T] [--top-k K]\n"
                  "                   [--top-p P] [--min-p P] (sampling defaults: the model file's) [--log-prompts] [--quiet] [-v | -vv]\n"
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
-                 "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap 64] [--preserve-thinking on|off]\n"
-                 "                   [--slots 1 (requests served side by side; aliases --parallel -np --sessions)] [--vram-reserve-mib 768]%s\n",
+                 "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
+                 "                   [--slots auto|N (requests served side by side, as many as fit up to 8; aliases --parallel -np --sessions)] [--vram-reserve-mib 256]%s\n",
                  spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4] [--prefill-planes 2]\n                   [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K]\n                   [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)]" : "");
 }
 
@@ -2177,7 +2188,7 @@ SamplerParams model_sampling(const gguf::File& g, SamplerParams s) {
 
 int run_main(int argc, char** argv, const MainSpec& spec) {
     MainOptions o;
-    bool have_model = false, checkpoints_set = false;
+    bool have_model = false, checkpoints_set = false, slots_set = false;
     std::optional<double> temperature, top_k, top_p, min_p;  // flags: they beat the model file
     for (int i = 1; i < argc; ++i) {
         auto is = [&](const char* a) { return std::strcmp(argv[i], a) == 0; };
@@ -2219,7 +2230,8 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (spec.gpu && is("--loopcd-ref-iter") && (v = val())) o.loopcd_ref_iter = std::atoi(v);
         else if (is("--checkpoints") && (v = val())) o.cfg.checkpoints = std::atoi(v), checkpoints_set = true;
         else if (is("--checkpoint-gap") && (v = val())) o.cfg.checkpoint_gap = std::atoi(v);
-        else if ((is("--slots") || is("--sessions") || is("--parallel") || is("-np")) && (v = val())) o.cfg.slots = std::atoi(v);
+        else if ((is("--slots") || is("--sessions") || is("--parallel") || is("-np")) && (v = val()))
+            o.cfg.slots = std::string(v) == "auto" ? kAutoSlots : std::atoi(v), slots_set = true;
         else if (is("--vram-reserve-mib") && (v = val())) o.cfg.vram_reserve_mib = std::atoi(v);
         else if (is("--api-key") && (v = val())) {
             if (!*v) {
@@ -2247,13 +2259,14 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
                      o.loopcd_omega);
         return 2;
     }
+    if (!slots_set && spec.gpu) o.cfg.slots = kAutoSlots;  // as many conversations as the card holds, up to eight
     if (!checkpoints_set && o.cfg.slots <= 64) o.cfg.checkpoints = std::max(o.cfg.checkpoints, 2 * o.cfg.slots);  // two per slot
     if (spec.gpu && o.loopcd_ref_iter < 1) {
         std::fprintf(stderr, "%s: --loopcd-ref-iter takes a loop iteration of at least 1, not %d\n", spec.prog, o.loopcd_ref_iter);
         return 2;
     }
     if (!have_model || o.ngram_n < 0 || o.ngram_n == 1 || o.ngram_n > 64 || o.ngram_max < 0 || o.ngram_max > 7 || (o.ctx > 0 && o.ctx < 16) || (o.ctx == 0 && !spec.gpu) || o.threads < 1 || o.port < 0 || o.port > 65535 || o.min_free_gb < 0 || o.cfg.checkpoints < 0 ||
-        o.cfg.checkpoints > 4096 || o.cfg.checkpoint_gap < 1 || o.cfg.slots < 1 || o.cfg.slots > 64 || o.cfg.vram_reserve_mib < 0 || o.draft_k < 0 || o.draft_k > 7 || o.draft_vocab < 0 ||
+        o.cfg.checkpoints > 4096 || o.cfg.checkpoint_gap < 0 || o.cfg.slots < 1 || o.cfg.slots > 64 || o.cfg.vram_reserve_mib < 0 || o.draft_k < 0 || o.draft_k > 7 || o.draft_vocab < 0 ||
         (o.draft_quant != "q8" && o.draft_quant != "bf16" && o.draft_quant != "native" && o.draft_quant != "auto")) {
         usage(spec);
         return 2;

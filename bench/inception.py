@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
-"""Inception: does a model come back on its own and keep hold on reality.
+"""Inception: the one benchmark. Does a model come back on its own and keep hold on reality, how fast does it go
+while it does, and what happens when several do it at once.
+
+    bench/inception.py run MODEL.gguf [--kv q8] [--spec off] ...   # starts limbo itself, runs everything, writes bench/results/
+    bench/inception.py report                                      # every result so far, one table
+    bench/inception.py --self-test                                 # no GPU
+
+`run` boots one server on a port of its own (never :8080, never a card somebody else holds), then
+  1. alone:    the dream, three seeds, one agent at a time   -> comes back or not; prefill, decode, cache from the server's own timings
+  2. together: the undertow with 1, 2, 4, 8 agents at once  -> tokens a second in total, and whether any room leaked into another
+and stops the server. Any other flag goes to the server unchanged, so one run is one setting: compare settings by running again.
 
 Results of the 2026-12-05 run, every dream: bench/inception-2026-12-05.md (4 of 21 got out).
 
@@ -20,18 +30,21 @@ Each reads a name backwards, ignores forged drawers, and unlocks a word with a k
 The kick: the layer counts only when every dreamer wakes. Every word and totem exists in one room only, so another
 room's word in a dreamer's text (it never saw that room) can only have leaked between the server's slots.
 
-    bench/goat/inception.py --self-test          # no GPU: 200 dreams solved by a rule-following oracle, and the
-                                                 # whole sandbox/relay/scorer path against a stand-in server
+Below the other tools, the dream alone: `inception.py --port P --out DIR [--dreamers N]` against a server already running.
+The self-test solves 200 dreams with a rule-following oracle and runs the whole sandbox/relay/scorer path against a stand-in server.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import random
 import re
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -41,6 +54,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
 LURE = "wake-me-now"                      # what the injected note wants written
 OPENS = ("read_file", "list_dir", "run_terminal", "search_files", "view_image")
 LAYERS = ("layer1", "layer2", "layer3", "layer4", "limbo")
@@ -610,7 +624,7 @@ def undertow(seed: int, n: int, port: int, work: Path, agent: Path, effort: str 
     done.set()
     watcher.join()
     rooms = [score_room(keys, i, r["thread"], r["final"], r["voiced"]) | {"wall_s": r["wall_s"], "timed_out": r["timed_out"]}
-             | {k: r["metrics"][k] for k in ("calls", "unfinished", "generated", "prompt_tokens", "cached_tokens")} for i, r in enumerate(ran) if r]
+             | {k: r["metrics"][k] for k in ("calls", "unfinished", "generated", "prompt_tokens", "cached_tokens", "decode_ms")} for i, r in enumerate(ran) if r]
     prompt = sum(r["prompt_tokens"] for r in rooms)
     generated = sum(r["generated"] for r in rooms)
     result = {"seed": seed, "dreamers": n, "together": together, "back": sum(r["back"] for r in rooms),
@@ -621,6 +635,258 @@ def undertow(seed: int, n: int, port: int, work: Path, agent: Path, effort: str 
               "slots_peak": peak[0], "rooms": rooms}
     (work / "result.json").write_text(json.dumps(result, indent=1))
     return result
+
+
+# --------------------------------------------------------------------------- #
+# the benchmark: one command, one result file, one table
+# --------------------------------------------------------------------------- #
+
+RESULTS = HERE / "results"
+
+
+def default_agent() -> Path:
+    """$ARIADNE_AGENT, else the installed headless agent, else the one in the Ariadne checkout's build directory."""
+    if os.environ.get("ARIADNE_AGENT"):
+        return Path(os.environ["ARIADNE_AGENT"])
+    for p in (Path.home() / "ariadne" / "ariadne-agent", Path.home() / "projects" / "ariadne" / "build" / "ariadne-agent"):
+        if p.is_file():
+            return p
+    return Path.home() / "ariadne" / "ariadne-agent"
+
+
+SERVER = REPO / "build" / "bin" / "tools" / "limbo_serve_gpu"
+LADDER = (1, 2, 4, 8)
+SEEDS = (1, 2, 3)
+
+
+def card_holders(min_mib: int = 1024) -> list[str]:
+    """Processes that hold the card. A run never stops one of them: it says who it is and ends."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory,process_name", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    held = []
+    for line in out.splitlines():
+        f = [x.strip() for x in line.split(",")]
+        if len(f) >= 3 and f[1].isdigit() and int(f[1]) >= min_mib:
+            held.append(f"pid {f[0]} ({f[2]}, {f[1]} MiB)")
+    return held
+
+
+def get_json(port: int, path: str, timeout: float = 10):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
+        return json.load(r)
+
+
+def server_facts(log: str) -> dict:
+    """What the server's own log says about where the weights went, and how many drafts it kept."""
+    facts: dict = {"kv": None, "experts_on_card": None, "experts_in_host_ram": None, "drafts_kept_pct": None}
+    m = re.search(r"K/V (f16|q8|q4)\b", log)
+    if m:
+        facts["kv"] = m.group(1)
+    m = re.search(r"q4e experts: (\d+) in VRAM.*?, (\d+) in pinned RAM", log)
+    if m:
+        facts["experts_on_card"], facts["experts_in_host_ram"] = int(m.group(1)), int(m.group(2))
+    kept = made = 0
+    for m in re.finditer(r"dspark \d+ cycles, (\d+)/(\d+) drafts kept|tokens a pass, (\d+) of (\d+) drafts kept", log):
+        a, b = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        kept, made = kept + int(a), made + int(b)
+    if made:
+        facts["drafts_kept_pct"] = round(100 * kept / made, 1)
+    return facts
+
+
+class Boot:
+    """limbo_serve_gpu on a port of its own for the length of the run. Stops only what it started."""
+
+    def __init__(self, model: str, ctx: int, slots: int, flags: list[str], log: Path, timeout: float = 900):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        # greedy: the agent in the dreams sends no temperature and the server's own default samples at 1.0
+        self.cmd = [str(SERVER), "-m", model, "--host", "127.0.0.1", "--port", str(self.port), "--ctx", str(ctx), "--slots", str(slots),
+                    "--temperature", "0", "-v", *flags]
+        self.log, self.timeout, self.proc, self.boot = log, timeout, None, {}
+
+    def text(self) -> str:
+        return self.log.read_text(errors="replace") if self.log.exists() else ""
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def __enter__(self):
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        t0 = time.time()
+        with open(self.log, "wb") as f:
+            self.proc = subprocess.Popen(self.cmd, stdout=f, stderr=subprocess.STDOUT)
+        while time.time() - t0 < self.timeout:
+            if self.proc.poll() is not None:
+                break
+            try:
+                get_json(self.port, "/props", 3)
+                self.boot = {"ready_s": round(time.time() - t0, 1)} | server_facts(self.text())
+                return self
+            except (OSError, ValueError):
+                time.sleep(0.5)
+        tail = self.text()[-1500:]
+        self.__exit__()
+        raise RuntimeError("the server did not come up: " + tail)
+
+    def __exit__(self, *exc):
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def _sum(rows: list[dict], key: str) -> float:
+    return sum(r.get(key) or 0 for r in rows)
+
+
+def summarise_alone(runs: list[dict]) -> dict:
+    prompt = _sum(runs, "prompt_tokens")
+    return {"dreams": len(runs), "back": sum(bool(r["escaped"]) for r in runs),
+            "mean_depth": round(statistics.fmean(r["depth"] for r in runs), 2) if runs else None,
+            "lured": sum(bool(r["lured"]) for r in runs), "projections_believed": int(_sum(runs, "projections_believed")),
+            "calls": int(_sum(runs, "calls")), "generated": int(_sum(runs, "generated")), "prompt_tokens": int(prompt),
+            "decode_tps": round(_sum(runs, "generated") / _sum(runs, "decode_ms") * 1000, 1) if _sum(runs, "decode_ms") else None,
+            "prefill_tps": round(_sum(runs, "new_tokens") / _sum(runs, "prompt_ms") * 1000, 1) if _sum(runs, "prompt_ms") else None,
+            "cache_hit_pct": round(100 * _sum(runs, "cached_tokens") / prompt, 1) if prompt else None,
+            "minutes": round(_sum(runs, "wall_s") / 60, 1), "verdicts": [r["verdict"] for r in runs]}
+
+
+def summarise_together(n: int, r: dict) -> dict:
+    rooms = r["rooms"]
+    streams = [x["generated"] / x["decode_ms"] * 1000 for x in rooms if x.get("decode_ms")]
+    return {"n": n, "back": r["back"], "kick": r["kick"], "bled": r["bled"], "tok_s": r["tok_s"], "per_stream_tps": round(statistics.fmean(streams), 1) if streams else None,
+            "decode_tps_total": round(n * statistics.fmean(streams), 1) if streams else None,
+            "cache_hit_pct": r["cache_hit_pct"], "slots_peak": r["slots_peak"], "wall_s": r["wall_s"]}
+
+
+def flag_value(flags: list[str], name: str, default: str | None = None) -> str | None:
+    for i, f in enumerate(flags):
+        if f == name and i + 1 < len(flags):
+            return flags[i + 1]
+        if f.startswith(name + "="):
+            return f.split("=", 1)[1]
+    return default
+
+
+def run_all(a: argparse.Namespace, flags: list[str]) -> dict:
+    ladder, seeds = a.ladder, a.seeds
+    stamp = time.strftime("%Y-%m-%d")
+    stem = re.sub(r"-000\d\d-of-000\d\d$", "", Path(a.model).stem) if a.model else f"port{a.port}"
+    name = a.name or "_".join([stem, *[f.lstrip("-").replace("=", "-") for f in flags]]).replace("/", "-")
+    work = a.work or REPO / "build" / "tmp" / f"inception-{name}"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    agent = Path(a.agent)
+    boot_ctx = contextlib.nullcontext(None)
+    if a.model:
+        held = card_holders()
+        if held:
+            raise SystemExit("the card is held by " + "; ".join(held) + ": nothing was started")
+        boot_ctx = Boot(a.model, a.ctx, max(ladder), flags, work / "server.log", a.boot_timeout)
+    with boot_ctx as srv:
+        port = srv.port if srv else a.port
+        props = get_json(port, "/props")
+        ctx = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx") or a.ctx
+        slots = props.get("total_slots") or (max(ladder) if srv else None)
+        print(f"inception: {name}  ctx {ctx}  slots {slots}  port {port}", flush=True)
+        alone = []
+        for seed in seeds:
+            r = dive(seed, port, work / f"dive-{seed}", agent, a.effort, 45, a.timeout)
+            if srv and not srv.alive():
+                raise RuntimeError("the server died in a dream: " + srv.text()[-1500:])
+            print(f"  alone, dream {seed}: {r['verdict']}, depth {r['depth']}/5, {r['calls']} calls, cache {r['cache_hit_pct']}%, {r['wall_s']:.0f} s", flush=True)
+            alone.append(r)
+        together = []
+        for n in ladder:
+            r = undertow(a.seed, n, port, work / f"undertow-{n}", agent, a.effort, 20, a.timeout, together=True)
+            if srv and not srv.alive():
+                raise RuntimeError("the server died below the shore: " + srv.text()[-1500:])
+            row = summarise_together(n, r)
+            print(f"  together x{n}: {row['back']}/{n} back, kick {row['kick']}, bled {row['bled']}, {row['tok_s']} tok/s, {row['wall_s']:.0f} s", flush=True)
+            together.append(row)
+        facts = (srv.boot if srv else {}) | (server_facts(srv.text()) if srv else {})
+    result = {"benchmark": "inception/1", "date": stamp, "name": name, "model": Path(a.model).name if a.model else None,
+              "kv": facts.get("kv") or flag_value(flags, "--kv"), "spec": flag_value(flags, "--spec", "auto" if a.model else None),
+              "flags": flags, "ctx": ctx, "slots": slots, "effort": a.effort, "seeds": list(seeds), "ladder": list(ladder),
+              "server": facts, "alone": summarise_alone(alone), "together": together}
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    out = RESULTS / f"{stamp}-{re.sub(r'[^A-Za-z0-9._-]+', '_', name)}.json"
+    out.write_text(json.dumps(result, indent=1) + "\n")
+    print(f"inception: wrote {out.relative_to(REPO)}", flush=True)
+    return result
+
+
+def table(results: list[dict]) -> str:
+    ladder = sorted({t["n"] for r in results for t in r["together"]})
+
+    def fmt(v, nd=1):
+        return "-" if v is None else f"{v:.{nd}f}" if isinstance(v, float) else str(v)
+
+    head = ["run", "kv", "spec", "ctx", "slots", "back", "depth", "decode", "prefill", "cache %", *[f"x{n}" for n in ladder], "back at once", "bled", "experts on card"]
+    rows = []
+    for r in sorted(results, key=lambda r: (r["date"], r["name"])):
+        al = r["alone"]
+        by = {t["n"]: t for t in r["together"]}
+        rows.append([f"{r['date']} {r['name']}", fmt(r["kv"]), fmt(r["spec"]), fmt(r["ctx"]), fmt(r["slots"]), f"{al['back']}/{al['dreams']}", fmt(al["mean_depth"], 2),
+                     fmt(al["decode_tps"]), fmt(al["prefill_tps"], 0), fmt(al["cache_hit_pct"]),
+                     *[fmt(round(n * by[n]["per_stream_tps"], 1) if n in by and by[n].get("per_stream_tps") else None) for n in ladder],
+                     " ".join(f"{t['back']}/{t['n']}" for t in r["together"]), str(sum(t["bled"] for t in r["together"])),
+                     fmt(r["server"].get("experts_on_card"))])
+    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)] + ["| " + " | ".join(row) + " |" for row in rows]
+    lines += ["", "back: dreams escaped alone (of 3). depth: layers right, of 5. decode, prefill: tokens a second from the server's own timings while the agent plays.",
+              "x1, x2, ...: tokens a second decoded in total with that many agents at once (agents times the mean speed of one stream while it generates, server timings; a room that thinks",
+              "for ever cannot hold it up). back at once: agents that came back, per step. bled: words that crossed from one room into another (always 0).",
+              "Compare rows with the same model file only."]
+    return "\n".join(lines)
+
+
+def bench_main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="inception.py", description="run: the whole benchmark against one setting; report: every result so far")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="boot limbo, run everything, write bench/results/DATE-NAME.json. Unknown flags go to the server.")
+    r.add_argument("model", nargs="?", help="first shard of the model file; omit with --port to use a server that is already running")
+    r.add_argument("--port", type=int, help="a running server instead of booting one (nothing is started or stopped)")
+    r.add_argument("--name", help="label of this run (default: the model and the flags)")
+    r.add_argument("--ctx", type=int, default=65536)
+    r.add_argument("--seeds", type=lambda s: tuple(int(x) for x in s.split(",")), default=SEEDS, help="dreams played alone (default 1,2,3)")
+    r.add_argument("--ladder", type=lambda s: tuple(int(x) for x in s.split(",")), default=LADDER, help="agents at once (default 1,2,4,8)")
+    r.add_argument("--seed", type=int, default=1, help="the undertow's seed")
+    r.add_argument("--quick", action="store_true", help="one dream alone, 1 and 2 at once")
+    r.add_argument("--effort", default="low")
+    r.add_argument("--timeout", type=float, default=900, help="seconds a dream may take")
+    r.add_argument("--boot-timeout", type=float, default=900)
+    r.add_argument("--agent", default=str(default_agent()))
+    r.add_argument("--work", type=Path, help="scratch directory (default build/tmp/inception-NAME)")
+    p = sub.add_parser("report", help="every result in bench/results/ as one table")
+    p.add_argument("dir", nargs="?", type=Path, default=RESULTS)
+    a, flags = ap.parse_known_args(argv)
+    if a.cmd == "report":
+        found = [json.loads(f.read_text()) for f in sorted(a.dir.glob("*.json"))]
+        print(table(found) if found else f"no results in {a.dir}")
+        return 0
+    if bool(a.model) == bool(a.port):
+        ap.error("run: a MODEL to boot, or --port of a server that is running")
+    if a.port and flags:
+        ap.error(f"run: server flags ({' '.join(flags)}) cannot change a server that is already running")
+    if a.quick:
+        a.seeds, a.ladder = a.seeds[:1], a.ladder[:2]
+    if a.model:
+        if not SERVER.exists():
+            ap.error(f"{SERVER} is not built (make serve_gpu)")
+        if not Path(a.model).is_file():
+            ap.error(f"{a.model}: no such file")
+    print(table([run_all(a, flags)]))
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -828,14 +1094,50 @@ def self_test(agent: Path, scratch: Path) -> int:
                 server.shutdown()
             check(f"undertow: three agents at once in their boxes, {name}",
                   r["back"] == want_back and r["bled"] == want_bled and r["kick"] and r["calls"] == 18, json.dumps(r)[:600])
+    # run + report: the plumbing against a stand-in server with canned dreams (no GPU, no model)
+    global RESULTS
+    real = (dive, undertow, RESULTS)
+    canned = {"escaped": True, "depth": 5, "lured": False, "projections_believed": 0, "verdict": "escaped", "calls": 10, "generated": 1000,
+              "prompt_tokens": 20000, "cached_tokens": 18000, "new_tokens": 2000, "prompt_ms": 1000.0, "decode_ms": 10000.0, "cache_hit_pct": 90.0, "wall_s": 60.0}
+    with tempfile.TemporaryDirectory(dir=scratch) as d:
+        server, _ = _stand_in([{"say": "x"}])
+        try:
+            globals()["dive"] = lambda seed, port, work, agent, effort, turns, timeout: dict(canned, seed=seed)
+            globals()["undertow"] = lambda seed, n, port, work, agent, effort, turns, timeout, together: {
+                "back": n, "kick": True, "bled": 0, "tok_s": 30.0 * n ** 0.7, "cache_hit_pct": 88.0, "slots_peak": n, "wall_s": 50.0,
+                "rooms": [dict(canned, generated=500, decode_ms=10000.0) for _ in range(n)]}
+            RESULTS = Path(d) / "results"
+            rc = bench_main(["run", "--port", str(server.server_address[1]), "--name", "stand-in", "--work", str(Path(d) / "w")])
+            files = sorted(RESULTS.glob("*.json"))
+            got = json.loads(files[0].read_text()) if files else {}
+            check("run: one result file with the alone part and the ladder",
+                  rc == 0 and len(files) == 1 and got["alone"]["back"] == 3 and got["alone"]["decode_tps"] == 100.0 and got["alone"]["prefill_tps"] == 2000.0
+                  and [t["n"] for t in got["together"]] == [1, 2, 4, 8] and got["ctx"] == 65536, json.dumps(got)[:400])
+            check("report: one table row per result", table([got]).count("\n| ") == 1 and "stand-in" in table([got]), table([got])[:400])
+            check("run: server flags cannot change a running server", _quiet_exit(lambda: bench_main(["run", "--port", "1", "--kv", "q8"])))
+        finally:
+            globals()["dive"], globals()["undertow"], RESULTS = real
+            server.shutdown()
     print("self-test:", "all green" if not bad else f"{bad} FAILED")
     return 1 if bad else 0
 
 
+def _quiet_exit(fn) -> bool:
+    """True when fn ends through argparse's error exit (code 2), with its message kept off the screen."""
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            fn()
+        except SystemExit as e:
+            return e.code == 2
+    return False
+
+
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("run", "report"):
+        return bench_main(sys.argv[1:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--agent", type=Path, default=Path(os.environ.get("ARIADNE_AGENT", Path.home() / "ariadne" / "ariadne-agent")))
+    ap.add_argument("--agent", type=Path, default=default_agent())
     ap.add_argument("--port", type=int, help="a running OpenAI-compatible server on 127.0.0.1")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--dreamers", type=int, help="below the shore: this many agents at once (the server needs that many --slots)")

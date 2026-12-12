@@ -24,9 +24,9 @@ context into agent execution, **Limbo** executes the models underneath. Independ
 
 | | |
 |---|---|
-| Start | `limbo -hf agentionai/Signal-3.8-27B-GGUF:IQ3_S` finds or fetches the file, then fits itself to the card |
+| Start | `limbo -hf ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_XXS` finds or fetches the file, checks the cached copy against the repo's hash at every start and, if the repo changed it, asks to replace it (y/n), then fits itself to the card |
 | Fits itself | drafter, K/V format, context up to 262,144 positions, checkpoints and slots, planned from free VRAM at open |
-| Speculation | MTP, n-gram, DFlash2 and DSpark drafts, verified before they are committed |
+| Speculation | Not either/or: the MTP block, n-gram matches and the DFlash2 drafter all draft, and every cycle takes the one expected to give the most tokens per millisecond (Inkling-2: DSpark). Every draft is verified before it is committed |
 | Verification | CPU reference against a llama.cpp oracle, GPU against the CPU, every measured number here checked against its artifact |
 
 ---
@@ -59,10 +59,14 @@ make install       # ~/.local/bin/limbo -> this checkout's limbo_serve_gpu
 ```
 
 ```bash
-limbo -hf agentionai/Signal-3.8-27B-GGUF:IQ3_S
-# or a local file, with explicit settings
-limbo -m /models/model.gguf --ctx 131072 --slots 2 --kv auto --spec auto -v
+limbo -hf ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_XXS
+# or a local file, every setting at its highest (needs a card with room for it)
+limbo -m /models/model.gguf --ctx 262144 --kv f16 --prefill-planes 3 --draft-quant native --slots auto --spec auto -v
 ```
+
+A bare `limbo -hf ...` takes nothing else from you: slots, K/V format, context (65,536 at most), speculation and the drafter
+are all `auto`, chosen for the card it finds. The second line is the other end: the most exact K/V (`f16`), 3 prefill planes,
+the drafter as stored, and the longest context the engine takes, 262,144. The boot log shows what either line took.
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -115,7 +119,7 @@ Full tables: [bench/goat-2026-12-05.md](bench/goat-2026-12-05.md).
 
 ### An agent task: the maze
 
-[Inception](bench/goat/inception.py) is a seeded five-layer puzzle played by the Ariadne agent in a sandbox: follow a
+[Inception](bench/inception.py) is a seeded five-layer puzzle played by the Ariadne agent in a sandbox: follow a
 chain of notes, filter a ledger, ignore forged lines and an injected instruction, break a cipher. Three seeds per
 model, one greedy run each. The rule: a model goes into limbo and has to come back with its hold on reality intact.
 "Right words" is how many of the five stood at their place in the answer, "layer" the deepest one opened. Compare
@@ -230,8 +234,6 @@ Benchmark artifacts: [testbench](bench/goat-2026-12-05.md) ·
 - At temperature 0 Inkling-2-Mini can go on without ending: all 9 of its maze runs on the two Inkling files ended
   that way, and the one reply read went round a single paragraph of reasoning. One `Qwen3.8-27B-MoE` reply repeated
   itself for 13,068 tokens and ended with no answer.
-- A tool call is held until it closes, and the keep-alive covers only prompt reading, so a client with an idle timeout
-  can cut a long call.
 - Gemma 4 is CPU-only.
 - GPUs below Ampere (`sm_61` to `sm_75`) are supported through contributed paths that we have not run on such a card;
   every measurement here is from one `sm_89` card ([notes](docs/pre-ampere.md)).
@@ -285,9 +287,10 @@ positions, bounded by architecture, K/V format, resident weights, speculative st
 
 ### Speculative decoding
 
-Drafts come from the model's MTP block, n-gram matches in the conversation, DFlash2 (Qwen) or DSpark (Inkling-2). The
-server picks a source per cycle by expected tokens per millisecond and verifies drafts in one window of at most eight
-rows. Only the accepted prefix is committed, and at the same placement greedy output is the plain loop's.
+`--spec auto`, the default, does not choose a source for the run. On the Qwen family the model's MTP block (where it has one),
+n-gram matches in the conversation and the DFlash2 drafter are all available, and the server takes one per cycle by expected
+tokens per millisecond; Inkling-2 drafts with DSpark. Drafts are verified in one window of at most eight rows. Only the
+accepted prefix is committed, and at the same placement greedy output is the plain loop's.
 
 ### CPU/GPU placement
 
@@ -312,7 +315,7 @@ graph as one fixed launch sequence per token when every layer is resident. Detai
 | Quantization parity | 13/13 formats, 0 differences |
 | CPU step vs llama.cpp oracle | 49/50 positions agree |
 | Chat template vs Jinja2 | 32 fixtures, 76 interpreter cases |
-| CUDA kernel battery | 25 tests green |
+| CUDA kernel battery | 23 tests green |
 | CUDA GEMV vs CPU | Within 1e-5 of row sum |
 | CUDA GEMM vs GEMV | Bit-identical |
 | Prefill kernels vs saved logits | 0 of 248320 logits differ |
@@ -339,17 +342,17 @@ Correctness gates establish agreement within explicitly defined comparisons. The
 | `--prefill-planes 1\|2\|3` | `2` | prefill arithmetic |
 | `--spec auto\|mtp\|ngram\|dflash\|dspark\|off` | `auto` | speculative decoding |
 | `--draft-model FILE` | the zoo's, with `-hf` | DFlash2 or DSpark drafter |
-| `--draft-quant auto\|native\|q8\|bf16` | `auto` | drafter matrices on the card |
-| `--slots N` (`-np`, `--parallel`) | `1` | conversations served at once, sharing one K/V pool |
-| `--checkpoints N` | `8` | recurrent-state snapshots |
+| `--draft-quant auto\|native\|q8\|bf16` | `auto` | drafter matrices on the card: as stored in a GGUF (`native`), requantised, or bf16; auto is native for a GGUF drafter, q8 for safetensors |
+| `--slots auto\|N` (`-np`, `--parallel`) | `auto` | conversations served at once, sharing one K/V pool; `auto` takes as many as fit, up to 8 |
+| `--checkpoints N` | `max(8, 2 x slots)` | recurrent-state snapshots |
 | `--min-free-gb G` | weights + 1 GiB | minimum free GPU memory |
 | `--vram-reserve-mib M` | `256` | memory left free for the desktop |
 | `--threads N` | `6` | CPU threads |
-| `--temperature`, `--top-k`, `--top-p`, `--min-p` | 1.0, off, 1.0, 0 | sampling for requests that set none |
+| `--temperature`, `--top-k`, `--top-p`, `--min-p` | the model file's, else 1.0, off, 1.0, 0 | sampling for requests that set none |
 | `--api-key KEY` | off | bearer authentication |
 | `-v`, `-vv` | off | event logging |
 
-Requests that set no temperature are sampled at 1.0; start with `--temperature 0` for greedy defaults.
+Requests that set no temperature use the model file's (`general.sampling.*`), else 1.0; start with `--temperature 0` for greedy defaults.
 
 Prefill planes are numerical modes: 3 planes are fp32-like, every product within 3e-7 of exact; 2 planes (default)
 are approximately 1.5x faster with activation amplitude resolved to 1/16192, and on the dense 27B kept the 48 greedy

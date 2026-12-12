@@ -15,6 +15,16 @@ $(BIN)/tools/limbo_serve_gpu: tools/limbo_serve_gpu.cu $(CUDA_LIB) $(LIB) $(wild
 	@mkdir -p $(dir $@)
 	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) $< $(CUDA_LIB) $(LIB) -o $@
 
+# `limbo_kld`: how far a K/V format moves the next-token distribution (tools/limbo_kld.cu); no server, no network.
+TOOL_BINS += $(BIN)/tools/limbo_kld
+
+.PHONY: kld
+kld: $(BIN)/tools/limbo_kld
+
+$(BIN)/tools/limbo_kld: tools/limbo_kld.cu $(CUDA_LIB) $(LIB) $(wildcard include/limbo/cuda/*.hpp)
+	@mkdir -p $(dir $@)
+	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -Xcompiler -fopenmp $< $(CUDA_LIB) $(LIB) -lgomp -o $@
+
 # `limbo`: the same server under its short name (`limbo -hf org/repo:QUANT`). build/bin/limbo beside the tools; `make install`
 # links it into $(PREFIX)/bin (~/.local/bin), pointing at this checkout's build.
 PREFIX ?= $(HOME)/.local

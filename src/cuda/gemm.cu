@@ -1226,7 +1226,7 @@ std::vector<FragScratch> g_frag;
 }  // namespace
 
 bool frag_reserve(cudaStream_t s, std::string* err, bool wide_only) {
-    if (g_frag_on <= 0) return true;
+    if (g_frag_on <= 0 || dev_max_smem() <= 49152) return true;
     std::lock_guard<std::mutex> lk(g_frag_mu);
     for (const FragScratch& f : g_frag)
         if (f.s == s) return true;

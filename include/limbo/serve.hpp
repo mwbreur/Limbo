@@ -20,7 +20,7 @@
 // positional, so nothing is copied or shifted: the rows past the restore point are overwritten as they are
 // read. Without snapshot support a mismatch resets the backend and re-reads the prompt.
 //
-// Slots: when the backend can hold several conversations (Backend::set_slots) the server asks for Config::slots of them (default 1;
+// Slots: when the backend can hold several conversations (Backend::set_slots) the server asks for Config::slots of them (Config's default is 1, the GPU server's command line asks for auto: up to eight;
 // as many as fit, leaving Config::vram_reserve_mib free). The slots are peers: each has its own tape and checkpoints, and they
 // share one K/V pool (docs/paged-kv.md). A request goes to the slot that can reuse the most of its prompt (the whole tape
 // if the prompt extends it, else the newest checkpoint at or before the divergence) provided that is more
@@ -90,6 +90,8 @@ struct Backend {
     // per token; a backend with a batched prompt pass raises prefill_chunk() and overrides it.
     virtual void prefill(const int32_t* tokens, int n, int pos0);
     virtual int prefill_chunk() const { return 1; }
+    // Tokens one pass over the weights is worth: a prompt is not cut for a checkpoint into pieces shorter than this (a cut is a pass).
+    virtual int cut_min_tokens() const { return 64; }
     // Said once before the prompt is read: it ends at position `end` (the last token, which runs the head, included). A backend whose
     // drafter reads only the last positions of a prompt may skip the earlier ones; the default ignores it.
     virtual void prompt_end(int) {}
@@ -267,10 +269,11 @@ struct Config {
     bool log = true;                // one line per request on stderr
     bool log_prompts = false;       // also the rendered prompt
     int verbose = 0;                // 1 (-v): start-up block, per-request header, prompt pieces, decode summary, slot events; 2 (-vv): + every speculation cycle and yield
-    int keepalive_ms = 5000;        // SSE comment while the prompt is being read
+    int keepalive_ms = 5000;        // SSE comment after this long without a write: while the prompt is read and between decode steps (a held tool call too)
     int checkpoints = 8;            // recurrent-state snapshot slots to ask the backend for (0: none, mismatch = reset)
-    int checkpoint_gap = 64;        // tokens: a plain message boundary closer than this to the last cut or to the end of the prompt is not
-                                    // checkpointed (a cut costs a pass over the weights, ~40 ms on rung 1: it must save more than that)
+    int checkpoint_gap = 0;         // tokens: a plain message boundary closer than this to the last cut or to the end of the prompt is not
+                                    // checkpointed (a cut costs a pass over the weights: it must save more than that). 0: the backend's own
+                                    // figure (cut_min_tokens: 64 where every expert is on the card, a prefill chunk where they stream)
     int slots = 1;                  // slots to ask the backend for: as many as fit, up to this (1: one conversation at a time)
     int vram_reserve_mib = 256;     // device memory left free for the desktop when slots and snapshot slots are taken
     bool speculate = true;          // decode through Backend::decode_spec when the backend has it

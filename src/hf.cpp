@@ -19,13 +19,13 @@ namespace {
 // The helper huggingface_hub runs: mode, repo, argument in argv (never pasted into code); the answer is one path on
 // stdout, every message on stderr (the download's progress included), the exit status 0 or 2.
 constexpr const char* kHelper = R"PY(
-import os, re, shutil, sys
+import json, os, re, shutil, sys
 mode, repo, arg = sys.argv[1], sys.argv[2], sys.argv[3]
 def fail(msg):
     print("limbo -hf: " + msg, file=sys.stderr)
     sys.exit(2)
 try:
-    from huggingface_hub import HfApi, hf_hub_download, try_to_load_from_cache, constants
+    from huggingface_hub import HfApi, hf_hub_download, constants
 except ImportError:
     fail("needs huggingface_hub (pip install --user huggingface_hub)")
 dirs = [os.path.expanduser(d) for d in os.environ.get("LIMBO_MODEL_DIRS", "~/models").split(":") if d]
@@ -36,10 +36,14 @@ def local(name):
             if base in files:
                 return os.path.realpath(os.path.join(root, base))
     return None
+idents = {}   # file -> the hash the repo holds for it now (LFS sha256, else the git blob id): what the cache names its blobs; empty offline
 def listing():
+    sib = err = None
     try:
-        return {s.rfilename: (s.size or 0) for s in HfApi().model_info(repo, files_metadata=True).siblings}
+        sib = HfApi().model_info(repo, files_metadata=True).siblings
     except Exception as e:
+        err = e
+    if sib is None:   # offline: what the cache holds, with no hashes to compare
         root = os.path.join(constants.HF_HUB_CACHE, "models--" + repo.replace("/", "--"), "snapshots")
         out = {}
         for snap in sorted(os.listdir(root)) if os.path.isdir(root) else []:
@@ -48,32 +52,141 @@ def listing():
                 for f in fs:
                     out.setdefault(os.path.relpath(os.path.join(r, f), base), 0)
         if not out:
-            fail("%s: cannot list it (%s) and the cache holds nothing of it" % (repo, type(e).__name__))
-        return out
+            fail("%s: cannot list it (%s) and the cache holds nothing of it" % (repo, type(err).__name__))
+    else:
+        out = {s.rfilename: (s.size or 0) for s in sib}
+        for s in sib:
+            idents[s.rfilename] = (s.lfs["sha256"] if s.lfs else s.blob_id) or ""
+    if os.environ.get("LIMBO_HF_IDENTS"):   # tests: {file: hash} over what the repo said
+        idents.update(json.load(open(os.environ["LIMBO_HF_IDENTS"])))
+    return out
+snaps = os.path.join(constants.HF_HUB_CACHE, "models--" + repo.replace("/", "--"), "snapshots")
+def blob_of(p):
+    return os.path.basename(os.path.realpath(p))
+def cached(f):
+    """(the copy of f in the cache that is the repo's file now, the outdated copies). Every snapshot is looked at: a file the
+    repo did not change stays in the older ones. Without the repo's hash (offline) any cached copy counts as current."""
+    paths = [os.path.join(snaps, s, f) for s in (sorted(os.listdir(snaps)) if os.path.isdir(snaps) else [])]
+    paths = [p for p in paths if os.path.isfile(p)]
+    want = idents.get(f)
+    good = [p for p in paths if not want or blob_of(p) == want]
+    return (good[0] if good else None), [p for p in paths if p not in good]
 def have(f, look_local):
     p = local(f) if look_local else None
     if p:
         return p
-    c = try_to_load_from_cache(repo, f)
-    return c if isinstance(c, str) and os.path.exists(c) else None
+    good, old = cached(f)
+    return good or (old[-1] if old else None)
+def drop(p):
+    """An outdated cached copy: its link, and its blob when no other snapshot links it."""
+    blob = os.path.realpath(p)
+    os.remove(p)
+    used = any(os.path.realpath(os.path.join(r, n)) == blob for r, _, fs in os.walk(snaps) for n in fs)
+    if not used and blob != p and os.path.isfile(blob):
+        os.remove(blob)
+    d = os.path.dirname(p)
+    while d.startswith(snaps + os.sep):   # a snapshot folder that is empty now goes too
+        try:
+            os.rmdir(d)
+        except OSError:
+            break
+        d = os.path.dirname(d)
+    print("limbo -hf: removed the outdated copy of %s" % os.path.basename(p), file=sys.stderr)
+def agree(changed, sizes):
+    """Replace the outdated files? LIMBO_HF_UPDATE=yes always, =no never; otherwise ask on a terminal, and with none keep them."""
+    say = os.environ.get("LIMBO_HF_UPDATE", "").lower()
+    if say in ("yes", "y", "1", "on"):
+        return True
+    if say in ("no", "n", "0", "off"):
+        return False
+    gib = sum(sizes.get(f, 0) for f in changed) / 2**30
+    names = ", ".join(os.path.basename(f) for f in changed)
+    if not (os.isatty(0) and os.isatty(2)):
+        print("limbo -hf: %s changed upstream (%.1f GiB); keeping the outdated copy (LIMBO_HF_UPDATE=yes replaces it)" % (names, gib), file=sys.stderr)
+        return False
+    while True:
+        print("limbo -hf: %s changed upstream (%.1f GiB). Delete the old copy and fetch the new one? [y/n] " % (names, gib), end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline()
+        if not line:   # the terminal closed
+            return False
+        a = line.strip().lower()
+        if a in ("y", "yes"):
+            return True
+        if a in ("n", "no"):
+            return False
 def fetch(files, sizes, look_local=True):
-    missing = [f for f in files if not have(f, look_local)]
-    if missing:
-        need = sum(sizes.get(f, 0) for f in missing)
+    got, todo, old = {}, [], []
+    for f in files:
+        p = local(f) if look_local else None
+        if p:   # a file of the operator's own: never replaced, but said when its size is not the repo's
+            if sizes.get(f) and os.path.getsize(p) != sizes[f]:
+                print("limbo -hf: %s is %d bytes, the file in %s is %d: updated upstream? remove it here to fetch the new one"
+                      % (p, os.path.getsize(p), repo, sizes[f]), file=sys.stderr)
+            got[f] = p
+            continue
+        good, stale = cached(f)
+        if good:
+            got[f] = good
+        else:
+            todo.append(f)
+            if stale:
+                print("limbo -hf: %s changed upstream (here %s, now %s)" % (f, blob_of(stale[-1])[:10], idents[f][:10]), file=sys.stderr)
+                old += [(f, p) for p in stale]
+    changed = sorted({f for f, _ in old})
+    if changed and not os.environ.get("LIMBO_HF_DRY") and not agree(changed, sizes):
+        for f in changed:   # not replaced: the outdated copy is the one in use
+            got[f] = [p for g, p in old if g == f][-1]
+        todo = [f for f in todo if f not in changed]
+        old = []
+    if todo:
+        need = sum(sizes.get(f, 0) for f in todo)
         if os.environ.get("LIMBO_HF_DRY"):
-            print("limbo -hf: would download %.1f GiB from %s: %s" % (need / 2**30, repo, ", ".join(missing)), file=sys.stderr)
+            print("limbo -hf: would download %.1f GiB from %s: %s" % (need / 2**30, repo, ", ".join(todo)), file=sys.stderr)
             sys.exit(3)
         os.makedirs(constants.HF_HUB_CACHE, exist_ok=True)
+        if need + (2 << 30) > shutil.disk_usage(constants.HF_HUB_CACHE).free:
+            for f, p in old:   # no room for both: the outdated copies go first
+                if os.path.lexists(p) and blob_of(p) != idents.get(f):
+                    drop(p)
         free = shutil.disk_usage(constants.HF_HUB_CACHE).free
         if need + (2 << 30) > free:
             fail("%s: %.1f GiB to download, %.1f GiB free on the cache's disk (2 GiB stay free)" % (repo, need / 2**30, free / 2**30))
-        print("limbo -hf: downloading %d file(s), %.1f GiB, from %s" % (len(missing), need / 2**30, repo), file=sys.stderr)
-    return [have(f, look_local) or hf_hub_download(repo, f) for f in files]
+        print("limbo -hf: downloading %d file(s), %.1f GiB, from %s" % (len(todo), need / 2**30, repo), file=sys.stderr)
+    for f in todo:
+        mine = [p for g, p in old if g == f and os.path.lexists(p)]
+        try:
+            got[f] = hf_hub_download(repo, f)
+        except Exception as e:
+            if not mine:
+                raise
+            print("limbo -hf: could not fetch the new %s (%s); using the outdated copy" % (f, type(e).__name__), file=sys.stderr)
+            got[f] = mine[-1]
+        if idents.get(f) and blob_of(got[f]) != idents[f]:
+            print("limbo -hf: %s is not the repo's current file; using the copy that is here" % f, file=sys.stderr)
+    keep = {os.path.realpath(v) for v in got.values()}
+    for f, p in old:   # only once the new copy is here; never the one in use, and only what is still outdated (a download may have taken the same path)
+        if os.path.lexists(p) and os.path.realpath(p) not in keep and blob_of(p) != idents.get(f):
+            drop(p)
+    return [got[f] for f in files]
 sizes = listing()
 shard = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+def sidecar(first):
+    """The n-gram table of a Qwen4 repo: one file for every build, shipped as ngram/<name>.gguf, and the last shard of a build
+    under another name. The one already here (BF16 before Q8_0), else the Q8_0 (half the download; LIMBO_HF_NGRAM=bf16 takes the BF16)."""
+    base = os.path.basename(first)
+    cands = [f for f in sizes if f.endswith(".gguf") and re.search(r"-ngram-", os.path.basename(f))]
+    if not cands:
+        return None
+    fam = lambda f: len(os.path.commonprefix([base, os.path.basename(f)]))
+    cands = [f for f in cands if fam(f) == max(fam(c) for c in cands)]
+    here = [f for f in cands if have(f, True)]
+    if here:
+        return sorted(here, key=lambda f: "bf16" not in os.path.basename(f).lower())[0]
+    want = os.environ.get("LIMBO_HF_NGRAM", "q8_0").lower()
+    return sorted(cands, key=lambda f: (want not in os.path.basename(f).lower(), sizes.get(f, 0)))[0]
 if mode == "model":
     skip = re.compile(r"mmproj|dflash|dspark|imatrix", re.I)
-    table = re.compile(r"-PLE-")   # a lookup table shipped beside a model: GGUF in name, not a model
+    table = re.compile(r"-(PLE|ngram)-")   # a lookup table shipped beside a model: GGUF in name, not a model
     firsts = [f for f in sizes if f.endswith(".gguf") and not skip.search(os.path.basename(f))
               and not table.search(os.path.basename(f))
               and (not shard.search(f) or shard.search(f).group(1) == "00001")]
@@ -107,11 +220,18 @@ if mode == "model":
     first = cand[0]
     m = shard.search(first)
     files = [first] if not m else [first[:m.start()] + "-%05d-of-%s.gguf" % (k, m.group(2)) for k in range(1, int(m.group(2)) + 1)]
+    side = None
     if m:
         # A split set can ship a shard under another name: the Engram tables of a DeepSeek-V4 build are the last shard
         # of it, shipped as its own file and linked to the shard's name. Fetch only names the repo holds or a local
         # file answers for, and never spend the download on a set with a gap in it.
         absent = [f for f in files if f not in sizes and not have(f, True)]
+        if absent == files[-1:]:   # only the last shard is missing: a Qwen4 repo ships it as ngram/<name>.gguf
+            side = sidecar(first)
+            if side:
+                print("limbo -hf: %s is the n-gram table of every build here and the last shard of this one; using it as %s"
+                      % (side, os.path.basename(files[-1])), file=sys.stderr)
+                absent = []
         if absent:
             names = ", ".join(os.path.basename(f) for f in absent)
             remedy = ("link the file to that name beside the other shards, or put it in LIMBO_MODEL_DIRS"
@@ -122,7 +242,19 @@ if mode == "model":
             print("limbo -hf: %s is neither in the repo nor local (%s); fetching the rest" % (names, remedy),
                   file=sys.stderr)
             files = [f for f in files if f not in absent]
-    print(fetch(files, sizes)[0])
+    if side:
+        paths = fetch(files[:-1] + [side], sizes)
+        link = os.path.join(os.path.dirname(paths[0]), os.path.basename(files[-1]))
+        if os.path.islink(link) and not os.path.exists(link):
+            os.remove(link)   # left by a table that has since moved
+        if not os.path.lexists(link):
+            try:
+                os.symlink(paths[-1], link)
+            except OSError as e:
+                fail("cannot link %s as %s (%s): link it there yourself" % (paths[-1], link, e))
+        print(paths[0])
+    else:
+        print(fetch(files, sizes)[0])
 elif mode == "file":
     print(fetch([arg], sizes)[0])
 elif mode == "repo":

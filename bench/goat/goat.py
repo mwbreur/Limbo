@@ -14,7 +14,7 @@ Stages, one server per (model, arm):
     cache      a six-turn conversation over one document, then a fresh one over the same document
     load       a boot with --slots 8: several requests at once (LOAD_RUNS), total and per-request tokens a second
     quality    HumanEval, the same first N problems for every member of a family, greedy; code runs in Podman
-    inception  three seeded dreams through the Ariadne agent (inception.py)
+    inception  three seeded dreams through the Ariadne agent (bench/inception.py)
     undertow   a boot with --slots N: the N rooms below the shore, one after another and then all at once
     experts    qwen4exp only: a second boot with LIMBO_Q4E_TIME=1 for the share of expert lookups already on the card
 
@@ -39,7 +39,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-sys.path[:0] = [str(HERE), str(REPO / "bench" / "specbench")]
+sys.path[:0] = [str(HERE), str(REPO / "bench"), str(REPO / "bench" / "specbench")]
 import humaneval as he          # noqa: E402
 import inception                # noqa: E402
 import specbench as sb          # noqa: E402
