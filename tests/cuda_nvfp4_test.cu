@@ -66,7 +66,7 @@ int main() {
     }
 
     constexpr uint32_t type = static_cast<uint32_t>(limbo::Type::NVFP4);
-    constexpr int n_in = 1024, n_out = 256, T = 16, nt = 3;
+    constexpr int n_in = 1024, n_out = 256, T = 16;
     constexpr size_t row_bytes = size_t(n_in / 64) * 36;
 
     std::vector<uint8_t> w(size_t(n_out) * row_bytes);
