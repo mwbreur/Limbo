@@ -17,6 +17,8 @@ Exit code 0 only if every task succeeded.
 """
 import argparse
 import json
+import math
+import os
 import queue
 import sys
 import threading
@@ -97,17 +99,42 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--timeout", type=float, default=900, help="per-request socket timeout, s")
     args = ap.parse_args()
+    if args.workers < 1:
+        ap.error("--workers must be at least 1")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        ap.error("--timeout must be a finite number greater than 0")
+    if os.path.abspath(args.manifest) == os.path.abspath(args.out):
+        ap.error("--out must not overwrite --manifest")
 
     tasks = []
-    with open(args.manifest) as f:
-        for ln, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                tasks.append(json.loads(line))
-            except json.JSONDecodeError as e:
-                sys.exit("manifest line %d: %s" % (ln, e))
+    try:
+        with open(args.manifest, encoding="utf-8") as f:
+            for ln, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    task = json.loads(line)
+                except json.JSONDecodeError as e:
+                    sys.exit("manifest line %d: %s" % (ln, e))
+                if not isinstance(task, dict):
+                    sys.exit("manifest line %d: each task must be a JSON object" % ln)
+                for key in ("system", "user"):
+                    if key in task and not isinstance(task[key], str):
+                        sys.exit("manifest line %d: %s must be a string" % (ln, key))
+                raw_max_tokens = task.get("max_tokens", 300)
+                raw_temp = task.get("temp", 0)
+                if isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int):
+                    sys.exit("manifest line %d: max_tokens must be an integer" % ln)
+                if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
+                    sys.exit("manifest line %d: temp must be a number" % ln)
+                task["max_tokens"] = raw_max_tokens
+                task["temp"] = float(raw_temp)
+                if task["max_tokens"] < 0 or not math.isfinite(task["temp"]) or task["temp"] < 0:
+                    sys.exit("manifest line %d: max_tokens and temp must be non-negative (temp finite)" % ln)
+                tasks.append(task)
+    except OSError as e:
+        sys.exit("cannot read manifest: %s" % e)
     if not tasks:
         sys.exit("manifest is empty")
     workers = min(args.workers, len(tasks), 8)  # bands 1..8 are the ceiling

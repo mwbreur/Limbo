@@ -13,6 +13,7 @@ the ratios between levels are the signal.
 """
 import argparse
 import json
+import math
 import os
 import threading
 import time
@@ -61,30 +62,12 @@ def chat_stream(band, max_tokens, on_piece=None, timeout=600):
     return (ttft, chunks, wall)
 
 
-def run_level(n, max_tokens, barrier):
+def run_level(n, max_tokens):
     """n workers start simultaneously; returns list of result dicts."""
     results = [None] * n
     errors = []
 
-    def worker(i):
-        band = i + 1  # bands 1..8: the proven distinct-slot permutation
-        try:
-            barrier.wait()
-            ttft, chunks, wall = chat_stream(band, max_tokens)
-            results[i] = {"band": band, "ttft_ms": round(ttft),
-                          "chunks": chunks, "wall_s": round(wall, 2),
-                          "tok_s": round(chunks / wall, 1) if wall > 0 else 0}
-        except Exception as e:  # keep the level's table intact, note the loss
-            errors.append({"band": i + 1, "err": str(e)})
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
     barrier0 = threading.Barrier(n)
-    # rebind: worker uses the shared barrier
-    threads = []
-    for i in range(n):
-        t = threading.Thread(target=lambda i=i: (barrier0.wait(), _w(i, n, max_tokens, barrier0, results, errors)))
-        threads.append(t)
-    # simpler: inline worker closure
     threads = []
     for i in range(n):
         def w(i=i):
@@ -107,9 +90,6 @@ def run_level(n, max_tokens, barrier):
     return results, errors, level_wall
 
 
-def _w(*_args):  # unused placeholder kept out of the way
-    pass
-
 
 def main():
     global LIMBO
@@ -120,8 +100,21 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=160)
     ap.add_argument("--cooldown", type=float, default=2.0)
     args = ap.parse_args()
+    try:
+        levels = [int(x.strip()) for x in args.levels.split(",") if x.strip()]
+    except ValueError:
+        ap.error("--levels must be a comma-separated list of integers")
+    if not levels or any(n < 1 or n > 8 for n in levels):
+        ap.error("--levels must contain values from 1 through 8")
+    if len(set(levels)) != len(levels):
+        ap.error("--levels must not contain duplicates")
+    if 1 not in levels:
+        ap.error("--levels must include 1 for the speedup baseline")
+    if args.max_tokens < 1:
+        ap.error("--max-tokens must be at least 1")
+    if not math.isfinite(args.cooldown) or args.cooldown < 0:
+        ap.error("--cooldown must be a finite non-negative number")
     LIMBO = args.url.rstrip("/")
-    levels = [int(x) for x in args.levels.split(",")]
 
     # warm every band once so no level pays first-touch slot costs
     print("warmup: touching bands 1..%d" % max(levels))
@@ -133,7 +126,7 @@ def main():
 
     rows = []
     for n in levels:
-        results, errors, level_wall = run_level(n, args.max_tokens, None)
+        results, errors, level_wall = run_level(n, args.max_tokens)
         ok = [r for r in results if r]
         agg = sum(r["tok_s"] for r in ok)
         ttfts = sorted(r["ttft_ms"] for r in ok)
