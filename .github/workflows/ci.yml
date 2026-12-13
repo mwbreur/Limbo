@@ -38,7 +38,7 @@ jobs:
           python - <<'PY'
           import subprocess
           cases = [
-              (["python", "tools/limbo_pool.py", "--manifest", "/dev/null", "--workers", "0"], "--workers must be at least 1"),
+              (["python", "tools/limbo_pool.py", "--manifest", "/dev/null", "--out", "/tmp/limbo-pool-test.jsonl", "--workers", "0"], "--workers must be at least 1"),
               (["python", "bench/parallel_load.py", "--levels", "1,9"], "--levels must contain values from 1 through 8"),
               (["python", "bench/parallel_load.py", "--cooldown", "nan"], "--cooldown must be a finite non-negative number"),
           ]
