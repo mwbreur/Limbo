@@ -1,15 +1,14 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_nvfp4_test.cu — NVFP4 (64 elements in 36 bytes) on the GPU, against the format definition.
 // Exercises the host decoder and CUDA GEMV without requiring a model file.
-// Runs on the full supported CUDA range: Pascal uses the software fragment stand-ins; Turing and newer
-// use their architecture-specific implementations. SKIP (exit 0) without a CUDA device.
+// Exercises the scalar fallback on older devices and the architecture-specific GEMV paths on newer devices.
+// SKIP (exit 0) without a CUDA device.
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <string>
 #include <vector>
 
 #include "limbo/check.hpp"
