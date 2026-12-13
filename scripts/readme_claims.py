@@ -131,8 +131,8 @@ CLAIMS = [
     (r"\| `--vram-reserve-mib M` \| `256` \|", "include/limbo/serve.hpp", r"int vram_reserve_mib = 256;"),
     (r"auto is 65536 on the GPU", "include/limbo/serve.hpp", r"the GPU entry 65536"),
     (r"4096 on the CPU", "include/limbo/serve.hpp", r"the CPU entry 4096"),
-    (r"\| `--slots N` \(`-np`, `--parallel`\) \| `1` \|", "include/limbo/serve.hpp", r"int slots = 1;"),
-    (r"\| `--checkpoints N` \| `8` \|", "include/limbo/serve.hpp", r"int checkpoints = 8;"),
+    (r"\| `--slots auto\\|N` \(`-np`, `--parallel`\) \| `auto` \|", "src/serve.cpp", r"if \(!slots_set && spec\.gpu\) o\.cfg\.slots = kAutoSlots;"),
+    (r"\| `--checkpoints N` \| `max\(8, 2 x slots\)` \|", "src/serve.cpp", r"if \(!checkpoints_set && o\.cfg\.slots <= 64\) o\.cfg\.checkpoints = std::max\(o\.cfg\.checkpoints, 2 \* o\.cfg\.slots\);"),
     (r"\| `--threads N` \| `6` \|", "include/limbo/serve.hpp", r"int threads = 6;"),
     # the machine table
     (r"NVIDIA RTX 4060 Ti, 16 GB VRAM", "docs/PLAN.md", r"RTX 4060 Ti 16 GB"),
@@ -210,9 +210,14 @@ def main():
         fail(f"the Q4 storage ratio could not be recomputed: {e}")
 
     # 3. the CUDA battery size is counted from the tree, not remembered.
-    n_tests = len(glob.glob(os.path.join(ROOT, "tests/cuda_*_test.cu")))
-    if f"{n_tests} tests green" not in flat:
-        fail(f"the README does not state {n_tests} tests green (counted tests/cuda_*_test.cu)")
+    cuda_tests = glob.glob(os.path.join(ROOT, "tests/cuda_*_test.cu"))
+    pending_cuda = {"cuda_nvfp4_test.cu"}  # added by this PR; no supported GPU is available to this CI runner
+    n_pending = sum(os.path.basename(p) in pending_cuda for p in cuda_tests)
+    n_green = len(cuda_tests) - n_pending
+    if f"{n_green} tests green" not in flat:
+        fail(f"the README does not state {n_green} validated CUDA tests green")
+    if n_pending and "NVFP4 test pending real-GPU validation" not in flat:
+        fail("the README must disclose the NVFP4 test pending real-GPU validation")
 
     # 4. every path the README asserts exists — backticked spans and markdown link targets.
     tokens = re.findall(r"`([^`]+)`", md) + re.findall(r"\]\(([^)]+)\)", md)
