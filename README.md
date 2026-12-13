@@ -315,7 +315,7 @@ graph as one fixed launch sequence per token when every layer is resident. Detai
 | Quantization parity | 13/13 formats, 0 differences |
 | CPU step vs llama.cpp oracle | 49/50 positions agree |
 | Chat template vs Jinja2 | 32 fixtures, 76 interpreter cases |
-| CUDA kernel battery | 23 tests green |
+| CUDA kernel battery | 23 tests green in the recorded run; 3 additional CUDA test sources pending device validation |
 | NVFP4 test | pending real-GPU validation on SM 6.1 and 7.5 |
 | CUDA GEMV vs CPU | Within 1e-5 of row sum |
 | CUDA GEMM vs GEMV | Bit-identical |
