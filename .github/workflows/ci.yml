@@ -35,9 +35,18 @@ jobs:
           python -m py_compile tools/limbo_pool.py bench/parallel_load.py
           python tools/limbo_pool.py --help >/dev/null
           python bench/parallel_load.py --help >/dev/null
-          if python tools/limbo_pool.py --manifest /dev/null --workers 0 >/dev/null 2>&1; then exit 1; fi
-          if python bench/parallel_load.py --levels 1,9 >/dev/null 2>&1; then exit 1; fi
-          if python bench/parallel_load.py --cooldown nan >/dev/null 2>&1; then exit 1; fi
+          python - <<'PY'
+          import subprocess
+          cases = [
+              (["python", "tools/limbo_pool.py", "--manifest", "/dev/null", "--workers", "0"], "--workers must be at least 1"),
+              (["python", "bench/parallel_load.py", "--levels", "1,9"], "--levels must contain values from 1 through 8"),
+              (["python", "bench/parallel_load.py", "--cooldown", "nan"], "--cooldown must be a finite non-negative number"),
+          ]
+          for command, expected in cases:
+              result = subprocess.run(command, capture_output=True, text=True)
+              if result.returncode == 0 or expected not in result.stderr:
+                  raise SystemExit(f"unexpected validation result for {command}: {result.stderr}")
+          PY
 
       - name: Build and run registered tests
         run: make -j2 test
