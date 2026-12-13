@@ -211,13 +211,16 @@ def main():
 
     # 3. the CUDA battery size is counted from the tree, not remembered.
     cuda_tests = glob.glob(os.path.join(ROOT, "tests/cuda_*_test.cu"))
-    pending_cuda = {"cuda_nvfp4_test.cu"}  # added by this PR; no supported GPU is available to this CI runner
-    n_pending = sum(os.path.basename(p) in pending_cuda for p in cuda_tests)
-    n_green = len(cuda_tests) - n_pending
-    if f"{n_green} tests green" not in flat:
-        fail(f"the README does not state {n_green} validated CUDA tests green")
-    if n_pending and ("NVFP4 test" not in flat or "pending real-GPU validation" not in flat):
-        fail("the README must disclose the NVFP4 test pending real-GPU validation")
+    # "23 tests green" is a recorded hardware run, not the count of source files.
+    # New source files are not green merely because they exist or skip on CPU-only CI.
+    n_validated = 23
+    n_additional = len(cuda_tests) - n_validated
+    if n_additional < 0:
+        fail(f"the CUDA test tree has only {len(cuda_tests)} sources, below the recorded {n_validated} green tests")
+    if f"{n_validated} tests green" not in flat:
+        fail(f"the README must preserve the recorded {n_validated}-test hardware result")
+    if n_additional > 0 and f"{n_additional} additional CUDA test sources pending device validation" not in flat:
+        fail(f"the README must disclose {n_additional} CUDA test sources outside the recorded hardware run")
 
     # 4. every path the README asserts exists — backticked spans and markdown link targets.
     tokens = re.findall(r"`([^`]+)`", md) + re.findall(r"\]\(([^)]+)\)", md)
