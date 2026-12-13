@@ -122,11 +122,14 @@ def main():
                 for key in ("system", "user"):
                     if key in task and not isinstance(task[key], str):
                         sys.exit("manifest line %d: %s must be a string" % (ln, key))
-                try:
-                    task["max_tokens"] = int(task.get("max_tokens", 300))
-                    task["temp"] = float(task.get("temp", 0))
-                except (TypeError, ValueError, OverflowError):
-                    sys.exit("manifest line %d: max_tokens must be an integer and temp a number" % ln)
+                raw_max_tokens = task.get("max_tokens", 300)
+                raw_temp = task.get("temp", 0)
+                if isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int):
+                    sys.exit("manifest line %d: max_tokens must be an integer" % ln)
+                if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
+                    sys.exit("manifest line %d: temp must be a number" % ln)
+                task["max_tokens"] = raw_max_tokens
+                task["temp"] = float(raw_temp)
                 if task["max_tokens"] < 0 or not math.isfinite(task["temp"]) or task["temp"] < 0:
                     sys.exit("manifest line %d: max_tokens and temp must be non-negative (temp finite)" % ln)
                 tasks.append(task)
