@@ -111,8 +111,8 @@ def main():
         ap.error("--levels must include 1 for the speedup baseline")
     if args.max_tokens < 1:
         ap.error("--max-tokens must be at least 1")
-    if args.cooldown < 0:
-        ap.error("--cooldown must be non-negative")
+    if not math.isfinite(args.cooldown) or args.cooldown < 0:
+        ap.error("--cooldown must be a finite non-negative number")
     LIMBO = args.url.rstrip("/")
 
     # warm every band once so no level pays first-touch slot costs
