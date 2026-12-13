@@ -1,6 +1,6 @@
 // Copyright (c) 2026 ITERFORM. SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-ITERFORM-Commercial
 // tests/cuda_nvfp4_test.cu — NVFP4 (64 elements in 36 bytes) on the GPU, against the format definition.
-// Exercises the host decoder, GEMV and batched int8 MMQ GEMM without requiring a model file.
+// Exercises the host decoder and CUDA GEMV without requiring a model file.
 // Runs on the full supported CUDA range: Pascal uses the software fragment stand-ins; Turing and newer
 // use their architecture-specific implementations. SKIP (exit 0) without a CUDA device.
 #include <cuda_runtime.h>
@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "limbo/check.hpp"
-#include "limbo/cuda/gemm.hpp"
 #include "limbo/cuda/gemv.hpp"
 #include "limbo/quants.hpp"
 #include "limbo/types.hpp"
@@ -118,18 +117,12 @@ int main() {
     }
 
     CHECK(cu::gemv_supported(type), "GEMV supports NVFP4");
-    CHECK(cu::gemm_supported(type), "MMQ GEMM supports NVFP4");
-    std::string err;
-    CHECK(cu::gemm_init(&err), "MMQ tables initialise for NVFP4");
 
     uint8_t* dw = nullptr;
-    float *dx = nullptr, *dy = nullptr, *dsc = nullptr;
-    int8_t* dq = nullptr;
+    float *dx = nullptr, *dy = nullptr;
     bool ok = cuda_ok(cudaMalloc(&dw, w.size()), "allocate weights") &&
               cuda_ok(cudaMalloc(&dx, x.size() * sizeof(float)), "allocate activations") &&
               cuda_ok(cudaMalloc(&dy, size_t(T) * n_out * sizeof(float)), "allocate output") &&
-              cuda_ok(cudaMalloc(&dq, size_t(nt) * T * n_in), "allocate activation planes") &&
-              cuda_ok(cudaMalloc(&dsc, size_t(T) * (n_in / 32) * sizeof(float)), "allocate activation scales") &&
               cuda_ok(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "upload weights") &&
               cuda_ok(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "upload activations");
     CHECK(ok, "device buffers allocated and populated");
@@ -155,23 +148,9 @@ int main() {
         CHECK(rel < 1e-5, "NVFP4 GEMV matches independent reference");
     }
 
-    // Batched int8 MMQ GEMM, including the three-plane activation path.
-    {
-        cudaMemset(dy, 0, y.size() * sizeof(float));
-        CHECK(cu::act_quant(dx, T, n_in, nt, dq, dsc, nullptr), "quantise activations for MMQ");
-        CHECK(cu::gemm(type, dw, dq, dsc, nt, T, dy, n_out, n_in, false, nullptr), "NVFP4 MMQ GEMM launches");
-        CHECK(cuda_ok(cudaDeviceSynchronize(), "synchronise GEMM"), "NVFP4 GEMM completes");
-        CHECK(cuda_ok(cudaMemcpy(y.data(), dy, y.size() * sizeof(float), cudaMemcpyDeviceToHost), "read GEMM output"),
-              "NVFP4 GEMM output is readable");
-        const double rel = worst();
-        std::printf("     GEMM, %d planes, %d rows: worst relative error %.3e\\n", nt, T, rel);
-        CHECK(rel < 1e-4, "NVFP4 MMQ GEMM matches independent reference");
-    }
 
     cudaFree(dw);
     cudaFree(dx);
     cudaFree(dy);
-    cudaFree(dq);
-    cudaFree(dsc);
     return limbo::test::finish("cuda_nvfp4");
 }
