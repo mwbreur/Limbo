@@ -55,7 +55,7 @@ int main() {
         const bool ok = limbo::hf::model(std::string(repo) + ":IQ2_S", &path, &err);
         if (!ok && err.find("huggingface_hub") != std::string::npos) {
             std::printf("--   huggingface_hub is not installed: skipped\n");
-    return limbo::test::finish("hf");
+            return limbo::test::finish("hf");
         }
         CHECK(ok, "a Qwen4 build whose second shard is the n-gram table resolves");
         CHECK(ok && fs::path(path).filename() == first, "the answer is the first shard");
