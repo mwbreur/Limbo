@@ -174,9 +174,9 @@ void CUPTIAPI cupti_done(CUcontext, uint32_t, uint8_t* buf, size_t, size_t valid
     CUpti_Activity* rec = nullptr;
     while (g_cupti.next(buf, valid, &rec) == CUPTI_SUCCESS) {
         if (rec->kind != CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL && rec->kind != CUPTI_ACTIVITY_KIND_KERNEL) continue;
-#if defined(CUPTI_API_VERSION) && CUPTI_API_VERSION >= 28
-        using CuptiKernelRec = CUpti_ActivityKernel13;
-#elif defined(CUPTI_API_VERSION) && CUPTI_API_VERSION >= 24
+#if defined(CUPTI_API_VERSION) && CUPTI_API_VERSION >= 24
+        // Kernel11 is the newest record CUDA's headers define (CUPTI 13.x still stops at
+        // Kernel11); there is no Kernel13 to select, so the old >= 28 branch never compiled.
         using CuptiKernelRec = CUpti_ActivityKernel11;
 #else
         using CuptiKernelRec = CUpti_ActivityKernel9;
