@@ -217,7 +217,7 @@ def main():
     if f"{n_green} tests green" not in flat:
         fail(f"the README does not state {n_green} validated CUDA tests green")
     if n_pending and ("NVFP4 test" not in flat or "pending real-GPU validation" not in flat):
-    if n_pending and ("NVFP4 test" not in flat or "pending real-GPU validation" not in flat):
+        fail("the README must disclose the NVFP4 test pending real-GPU validation")
 
     # 4. every path the README asserts exists — backticked spans and markdown link targets.
     tokens = re.findall(r"`([^`]+)`", md) + re.findall(r"\]\(([^)]+)\)", md)
