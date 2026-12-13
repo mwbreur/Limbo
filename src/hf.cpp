@@ -56,7 +56,8 @@ def listing():
     else:
         out = {s.rfilename: (s.size or 0) for s in sib}
         for s in sib:
-            idents[s.rfilename] = (s.lfs["sha256"] if s.lfs else s.blob_id) or ""
+            # RepoSibling.lfs is a BlobLfsInfo object, not a dict.
+            idents[s.rfilename] = (s.lfs.sha256 if s.lfs else s.blob_id) or ""
     if os.environ.get("LIMBO_HF_IDENTS"):   # tests: {file: hash} over what the repo said
         idents.update(json.load(open(os.environ["LIMBO_HF_IDENTS"])))
     return out
