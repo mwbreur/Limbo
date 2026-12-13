@@ -30,6 +30,14 @@ jobs:
       - name: Install Hugging Face test dependency
         run: python -m pip install --upgrade huggingface_hub
 
+      - name: Validate Python tooling
+        run: |
+          python -m py_compile tools/limbo_pool.py bench/parallel_load.py
+          python tools/limbo_pool.py --help >/dev/null
+          python bench/parallel_load.py --help >/dev/null
+          if python tools/limbo_pool.py --manifest /dev/null --workers 0 >/dev/null 2>&1; then exit 1; fi
+          if python bench/parallel_load.py --levels 1,9 >/dev/null 2>&1; then exit 1; fi
+
       - name: Build and run registered tests
         run: make -j2 test
 
