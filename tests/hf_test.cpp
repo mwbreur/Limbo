@@ -115,5 +115,38 @@ int main() {
         unsetenv("LIMBO_HF_UPDATE");
         unsetenv("LIMBO_HF_IDENTS");
     }
+    {   // Hugging Face returns RepoSibling.lfs as a BlobLfsInfo object, not a dict.
+        const fs::path fake = root / "fake-python";
+        const fs::path pkg = fake / "huggingface_hub";
+        const std::string h(64, 'c');
+        touch(pkg / "constants.py", "import os\nHF_HUB_CACHE = os.environ['HF_HUB_CACHE']\n");
+        touch(pkg / "__init__.py", R"PY(
+from types import SimpleNamespace
+class HfApi:
+    def model_info(self, repo, files_metadata=False):
+        assert files_metadata
+        sibling = SimpleNamespace(rfilename="chk-Q4_K_M.gguf", size=7, blob_id=None,
+                                  lfs=SimpleNamespace(sha256="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"))
+        return SimpleNamespace(siblings=[sibling])
+def hf_hub_download(*args, **kwargs):
+    raise AssertionError("a matching cached LFS blob must not be downloaded")
+)PY");
+        const std::string dir3 = "models--fresh-lfs--chk-GGUF";
+        const fs::path r = hub / dir3;
+        fs::create_directories(r / "refs");
+        fs::create_directories(r / "snapshots" / "abc123");
+        std::ofstream(r / "refs" / "main") << "abc123";
+        touch(r / "blobs" / h, "weights");
+        fs::create_symlink(fs::path("../../blobs") / h, r / "snapshots" / "abc123" / "chk-Q4_K_M.gguf");
+        const char* old_pythonpath = std::getenv("PYTHONPATH");
+        const std::string saved_pythonpath = old_pythonpath ? old_pythonpath : "";
+        setenv("PYTHONPATH", fake.c_str(), 1);
+        const bool ok = limbo::hf::model("fresh-lfs/chk-GGUF:Q4_K_M", &path, &err);
+        if (old_pythonpath) setenv("PYTHONPATH", saved_pythonpath.c_str(), 1);
+        else unsetenv("PYTHONPATH");
+        CHECK(ok && fs::path(path).filename() == "chk-Q4_K_M.gguf",
+              "RepoSibling LFS metadata objects expose sha256 as an attribute and match the cached blob");
+    }
+
     return limbo::test::finish("hf");
 }
