@@ -183,10 +183,14 @@ bool decode_attn(int f, const DevPlanes& c, const DevPlanes& p, const int* dpt, 
         if (f == 0)
             dec::attention(dq.p, static_cast<const __half*>(d.k), static_cast<const __half*>(d.v), dqf.p, out, scr.p, dpos.p, T, N_CTX, VPITCH, NH, NKV, HD,
                            1.0f / 16.0f, nullptr, pt);
+        else if (f == 1)
+            dec::attention_q8(dq.p, static_cast<const int8_t*>(d.k), static_cast<const uint16_t*>(d.ks),
+                              static_cast<const int8_t*>(d.v), static_cast<const uint16_t*>(d.vs), dqf.p, out, scr.p, dpos.p,
+                              T, N_CTX, NH, NKV, HD, 1.0f / 16.0f, nullptr, pt);
         else
-            (f == 1 ? dec::attention_q8 : dec::attention_q4)(dq.p, static_cast<const int8_t*>(d.k), static_cast<const uint16_t*>(d.ks),
-                                                               static_cast<const int8_t*>(d.v), static_cast<const uint16_t*>(d.vs), dqf.p, out, scr.p, dpos.p,
-                                                               T, N_CTX, NH, NKV, HD, 1.0f / 16.0f, nullptr, pt);
+            dec::attention_q4(dq.p, static_cast<const int8_t*>(d.k), static_cast<const uint16_t*>(d.ks),
+                              static_cast<const int8_t*>(d.v), static_cast<const uint16_t*>(d.vs), dqf.p, out, scr.p, dpos.p,
+                              T, N_CTX, NH, NKV, HD, 1.0f / 16.0f, nullptr, pt);
     }
     cudaDeviceSynchronize();
     return same(out_c.get(q.size()), out_p.get(q.size()));
@@ -205,10 +209,14 @@ bool decode_prep(int f, const Map& m, DevPlanes& c, DevPlanes& p, const int* dpt
         if (f == 0)
             dec::attn_prep(dqf.p, dkb.p, dvb.p, dqn.p, dkn.p, qo, static_cast<__half*>(d.k), static_cast<__half*>(d.v), dpos.p, T, VPITCH, 1e-6, 1e7, ROPE, NH,
                            NKV, HD, nullptr, pt);
+        else if (f == 1)
+            dec::attn_prep_q8(dqf.p, dkb.p, dvb.p, dqn.p, dkn.p, qo, static_cast<int8_t*>(d.k), static_cast<uint16_t*>(d.ks),
+                              static_cast<int8_t*>(d.v), static_cast<uint16_t*>(d.vs), dpos.p, T, 1e-6, 1e7, ROPE, NH, NKV, HD,
+                              nullptr, pt);
         else
-            (f == 1 ? dec::attn_prep_q8 : dec::attn_prep_q4)(dqf.p, dkb.p, dvb.p, dqn.p, dkn.p, qo, static_cast<int8_t*>(d.k), static_cast<uint16_t*>(d.ks),
-                                                               static_cast<int8_t*>(d.v), static_cast<uint16_t*>(d.vs), dpos.p, T, 1e-6, 1e7, ROPE, NH, NKV, HD,
-                                                               nullptr, pt, nullptr, 0);   // a call through the ternary's pointer takes every argument: defaults do not apply
+            dec::attn_prep_q4(dqf.p, dkb.p, dvb.p, dqn.p, dkn.p, qo, static_cast<int8_t*>(d.k), static_cast<uint16_t*>(d.ks),
+                              static_cast<int8_t*>(d.v), static_cast<uint16_t*>(d.vs), dpos.p, T, 1e-6, 1e7, ROPE, NH, NKV, HD,
+                              nullptr, pt);
     }
     cudaDeviceSynchronize();
     c.download(hc);
@@ -248,9 +256,14 @@ bool prompt(int f, const Map& m, DevPlanes& c, DevPlanes& p, const int* dpt, Pla
         }
         for (int k0 = 0; k0 < total; k0 += WP) {
             const int rows = std::min(WP, (total - k0 + 63) / 64 * 64);
-            (f == 1 ? ops::kv_expand_window : ops::kv_expand_window_q4)(static_cast<const int8_t*>(d.k), static_cast<const uint16_t*>(d.ks),
-                                                                        static_cast<const int8_t*>(d.v), static_cast<const uint16_t*>(d.vs), kw.p, vw.p, k0,
-                                                                        rows, total, NKV, WP, nullptr, pt);
+            if (f == 1)
+                ops::kv_expand_window(static_cast<const int8_t*>(d.k), static_cast<const uint16_t*>(d.ks),
+                                      static_cast<const int8_t*>(d.v), static_cast<const uint16_t*>(d.vs), kw.p, vw.p, k0,
+                                      rows, total, NKV, WP, nullptr, pt);
+            else
+                ops::kv_expand_window_q4(static_cast<const int8_t*>(d.k), static_cast<const uint16_t*>(d.ks),
+                                         static_cast<const int8_t*>(d.v), static_cast<const uint16_t*>(d.vs), kw.p, vw.p, k0,
+                                         rows, total, NKV, WP, nullptr, pt);
             const int flags = (k0 == 0 ? 1 : 0) | (k0 + WP >= total ? 2 : 0);
             ops::attention_rows_window(qo, kw.p, vw.p, dqf.p, out, pos0, T, k0, rows, WP, NH, NKV, HD, 1.0f / 16.0f, flags, ml.p, nullptr);
         }
