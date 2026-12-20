@@ -248,8 +248,13 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
     const int c = blockIdx.x, kh = blockIdx.y, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int G = n_head / n_kv, nthr = blockDim.x;
     __half* skv = reinterpret_cast<__half*>(sm);                                       // [kSelChunk][kVS]
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __half2* sqh = reinterpret_cast<__half2*>(sm + size_t(kSelChunk) * kVS * sizeof(__half));  // [G][kHD/2]
+    float* sp = reinterpret_cast<float*>(sqh + size_t(G) * (kHD / 2));                          // [G][kSelChunk]
+#else
     float* sq = reinterpret_cast<float*>(sm + size_t(kSelChunk) * kVS * sizeof(__half));  // [G][kHD]
     float* sp = sq + size_t(G) * kHD;                                                   // [G][kSelChunk]
+#endif
     int* spos = reinterpret_cast<int*>(sp + size_t(G) * kSelChunk);                     // [kSelChunk] K row offsets
     int* svb = spos + kSelChunk;                                                        // [kSelChunk] V page + position
     const int pos = pos0[0] + t, nv = (pos + 1) / kp;
@@ -257,7 +262,14 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
     const int n_cells = plain ? pos + 1 : n_top * kp + (pos + 1 - nv * kp);
     if (c * kPart >= n_cells) return;   // the combine reads only the row's own partials
     const int32_t* sl = sel + size_t(t) * n_top;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    for (int i = threadIdx.x; i < G * (kHD / 2); i += nthr) {
+        const float2 qf = *reinterpret_cast<const float2*>(q + (size_t(t) * n_head + size_t(kh) * G) * kHD + 2 * i);
+        sqh[i] = __float22half2_rn(qf);
+    }
+#else
     for (int i = threadIdx.x; i < G * kHD; i += nthr) sq[i] = q[(size_t(t) * n_head + size_t(kh) * G) * kHD + i];
+#endif
     const int h = kh * G + w;
     constexpr int kCpl = kSelChunk / 32;   // cells a lane scores
     float m_run = -INFINITY, s_run = 0.0f, num[8] = {};
@@ -300,9 +312,32 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         float sc[kCpl];
         float m = -INFINITY;
         if (w < G) {
-            const float2* qh = reinterpret_cast<const float2*>(sq + w * kHD);
             float a0[kCpl] = {}, a1[kCpl] = {};
             const __half2* kr = reinterpret_cast<const __half2*>(skv + lane * kKS);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            const __half2* qh = sqh + w * (kHD / 2);
+            for (int d0 = 0; d0 < kHD / 2; d0 += 32) {
+                __half2 hacc[kCpl];
+#pragma unroll
+                for (int k = 0; k < kCpl; ++k) hacc[k] = __float2half2_rn(0.0f);
+#pragma unroll
+                for (int di = 0; di < 32; ++di) {
+                    const int d2 = d0 + di;
+                    const __half2 qv = qh[d2];
+#pragma unroll
+                    for (int k = 0; k < kCpl; ++k) {
+                        hacc[k] = __hfma2(qv, kr[k * 32 * (kKS / 2) + d2], hacc[k]);
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < kCpl; ++k) {
+                    const float2 f = __half22float2(hacc[k]);
+                    a0[k] += f.x;
+                    a1[k] += f.y;
+                }
+            }
+#else
+            const float2* qh = reinterpret_cast<const float2*>(sq + w * kHD);
 #pragma unroll 4
             for (int d2 = 0; d2 < kHD / 2; ++d2) {
                 const float2 qv = qh[d2];
@@ -313,6 +348,7 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
                     a1[k] = fmaf(qv.y, kf.y, a1[k]);
                 }
             }
+#endif
 #pragma unroll
             for (int k = 0; k < kCpl; ++k) {
                 sc[k] = lane + 32 * k < nc ? (a0[k] + a1[k]) * scale : -INFINITY;
@@ -365,6 +401,24 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         __syncthreads();
         if (w < G) {
             const float* ph = sp + w * kSelChunk;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __half2 hnum[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) hnum[j] = __float2half2_rn(0.0f);
+            for (int i = 0; i < nc; ++i) {
+                const __half2 pv = __float2half2_rn(ph[i]);
+                const uint4 raw = *reinterpret_cast<const uint4*>(skv + i * kVS + lane * 8);
+                const __half2* v2 = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) hnum[j] = __hfma2(pv, v2[j], hnum[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(hnum[j]);
+                num[2 * j] += f.x;
+                num[2 * j + 1] += f.y;
+            }
+#else
             for (int i = 0; i < nc; ++i) {
                 const float pv = ph[i];
                 const uint4 raw = *reinterpret_cast<const uint4*>(skv + i * kVS + lane * 8);
@@ -376,6 +430,7 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
                     num[2 * j + 1] = fmaf(pv, f.y, num[2 * j + 1]);
                 }
             }
+#endif
         }
     }
     if (w >= G) return;
