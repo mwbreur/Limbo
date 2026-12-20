@@ -37,6 +37,8 @@ namespace limbo::cuda {
 
 namespace {
 
+constexpr uint32_t kIQ1_S = static_cast<uint32_t>(Type::IQ1_S);
+constexpr uint32_t kIQ1_M = static_cast<uint32_t>(Type::IQ1_M);
 constexpr uint32_t kIQ2_XXS = static_cast<uint32_t>(Type::IQ2_XXS);
 constexpr uint32_t kIQ2_XS = static_cast<uint32_t>(Type::IQ2_XS);
 constexpr uint32_t kIQ3_XXS = static_cast<uint32_t>(Type::IQ3_XXS);
@@ -49,6 +51,7 @@ __device__ uint32_t d_g3[512];
 __device__ uint64_t d_g2xxs[256];
 __device__ uint64_t d_g2xs[512];
 __device__ uint32_t d_g3xxs[256];
+__device__ uint64_t d_g1s[2048];
 __device__ uint8_t d_ksigns_e[128];
 bool g_exp_ready = false;
 
@@ -739,6 +742,89 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
     }
 }
 
+// ---- IQ1_S & IQ1_M gate/up + SwiGLU -----------------------------------------------------------------------
+// Algebraic identity: sum_j (g_j + delta) * x_j = dot(g, x) + delta * sum_j x_j (precomputed in xsum[s]).
+template <bool IS_M, int RPW>
+__global__ void __launch_bounds__(256, EXP_GU_BLK)
+    gate_up_iq1_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, uint64_t expert_bytes,
+                       const int32_t* __restrict__ ids, const float* __restrict__ x, float* __restrict__ h, int n_out,
+                       int n_sel, int slots_per_row, int x_stride) {
+    constexpr int NSB = 8, BS = IS_M ? 56 : 50, RB = NSB * BS;
+    __shared__ uint64_t s_g[2048];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int ib = lane >> 2, l = lane & 3;
+    float4 xr[NSB][2];
+    float xsum[NSB];
+    int xrow = -1;
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) s_g[i] = d_g1s[i];
+    __syncthreads();
+
+    const int chunks = n_out / (8 * RPW);
+    for (int item = blockIdx.x; item < chunks * n_sel; item += gridDim.x) {
+        const int slot = item / chunks, chunk = item - slot * chunks;
+        const int sid = ids[slot];
+        if (sid < 0) continue;
+        const uint64_t eoff = static_cast<uint64_t>(sid) * expert_bytes;
+        const int row0 = (chunk * 8 + warp) * RPW;
+        const int want = slots_per_row > 0 ? slot / slots_per_row : 0;
+        if (want != xrow) {
+            xrow = want;
+            const float* xp = x + static_cast<int64_t>(want) * x_stride;
+#pragma unroll
+            for (int s = 0; s < NSB; ++s) {
+                const float4 a = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
+                const float4 b = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
+                xr[s][0] = a;
+                xr[s][1] = b;
+                xsum[s] = (a.x + a.y) + (a.z + a.w) + (b.x + b.y) + (b.z + b.w);
+            }
+        }
+        float acc[2 * RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                const uint8_t* wr = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB;
+                float a = 0.f;
+#pragma unroll
+                for (int s = 0; s < NSB; ++s) {
+                    const uint8_t* sb = wr + s * BS;
+                    float dl, delta;
+                    uint32_t idx;
+                    if constexpr (IS_M) {
+                        uint32_t sc0 = sb[48] | (uint32_t(sb[49]) << 8);
+                        uint32_t sc1 = sb[50] | (uint32_t(sb[51]) << 8);
+                        uint32_t sc2 = sb[52] | (uint32_t(sb[53]) << 8);
+                        uint32_t sc3 = sb[54] | (uint32_t(sb[55]) << 8);
+                        const uint32_t sbits = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) | ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u);
+                        const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(sbits)));
+                        const uint32_t scw = (ib >> 1) == 0 ? sc0 : ((ib >> 1) == 1 ? sc1 : ((ib >> 1) == 2 ? sc2 : sc3));
+                        dl = d * static_cast<float>(2 * ((scw >> (6 * (ib & 1) + 3 * (l >> 1))) & 7u) + 1);
+                        const uint32_t qhb = sb[32 + 2 * ib + (l >> 1)];
+                        idx = static_cast<uint32_t>(sb[4 * ib + l]) | ((qhb << ((l & 1) ? 4 : 8)) & 0x700u);
+                        delta = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
+                    } else {
+                        const float d = h2f_u16(sb);
+                        const uint32_t hv = *reinterpret_cast<const unsigned short*>(sb + 34 + 2 * ib);
+                        dl = d * static_cast<float>(2 * ((hv >> 12) & 7u) + 1);
+                        delta = (hv & 0x8000u) ? -0.125f : 0.125f;
+                        idx = static_cast<uint32_t>(sb[2 + 4 * ib + l]) | (((hv >> (3 * l)) & 7u) << 8);
+                    }
+                    const uint2 g = reinterpret_cast<const uint2*>(s_g)[idx];
+                    float p = dot4(g.x, xr[s][0], 0.f);
+                    p = dot4(g.y, xr[s][1], p);
+                    a = fmaf(dl, fmaf(delta, xsum[s], p), a);
+                }
+                acc[2 * r + z] = a;
+            }
+        }
+        const float v = rscatter<2 * RPW, 16>(acc, lane);
+        constexpr int G = 32 / (2 * RPW);
+        const float other = __shfl_down_sync(0xffffffffu, v, G);
+        if (lane % (2 * G) == 0) h[static_cast<int64_t>(slot) * n_out + row0 + lane / (2 * G)] = silu_e(v) * other;
+    }
+}
+
 }  // namespace
 
 bool exp_init(std::string* err) {
@@ -747,6 +833,7 @@ bool exp_init(std::string* err) {
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_g3, quants::kIq3sGrid, sizeof(uint32_t) * 512);
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_g2xxs, quants::kIq2xxsGrid, sizeof(uint64_t) * 256);
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_g2xs, quants::kIq2xsGrid, sizeof(uint64_t) * 512);
+    if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_g1s, quants::kIq1sGrid, sizeof(uint64_t) * 2048);
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_g3xxs, quants::kIq3xxsGrid, sizeof(uint32_t) * 256);
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_ksigns_e, quants::kSignsIq2xs, sizeof(uint8_t) * 128);
     if (e != cudaSuccess) {
@@ -801,6 +888,16 @@ bool gemv_experts_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_
     if (type == kIQ3_XXS) {
         gate_up_iq3xxs_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
                                                           ids, x, h, n_out, n_sel, slots_per_row, x_stride);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (type == kIQ1_S) {
+        gate_up_iq1_kernel<false, RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
+                                                              ids, x, h, n_out, n_sel, slots_per_row, x_stride);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (type == kIQ1_M) {
+        gate_up_iq1_kernel<true, RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
+                                                             ids, x, h, n_out, n_sel, slots_per_row, x_stride);
         return cudaGetLastError() == cudaSuccess;
     }
     return false;
