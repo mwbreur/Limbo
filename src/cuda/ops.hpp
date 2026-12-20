@@ -153,7 +153,9 @@ void attn_prep_rows_q8(const float* qfull, const float* kbuf, const float* vbuf,
 // Q8 -> f16 for the window [k0, k0 + n_rows) of one layer's cache: K [row][kv head][256], V transposed [kv head][256][wp]; positions
 // at or past valid_end become 0. n_rows a multiple of 32.
 void kv_expand_window(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw, int k0,
-                      int n_rows, int valid_end, int n_head_kv, int wp, cudaStream_t s, const int* pt = nullptr);
+                      int n_rows, int valid_end, int n_head_kv, int wp, cudaStream_t s, const int* pt = nullptr,
+                      int res_pages = 0, const int8_t* hkq = nullptr, const uint16_t* hks = nullptr,
+                      const int8_t* hvq = nullptr, const uint16_t* hvs = nullptr);
 // The same two over a Q4 cache: the prep rotates the query, the key and the value and writes 4-bit codes; the expansion's keys
 // stay rotated (the rotated query scores them as the plain pair) and its values are rotated back.
 void attn_prep_rows_q4(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out,

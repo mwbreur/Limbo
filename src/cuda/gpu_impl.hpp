@@ -706,15 +706,20 @@ struct Gpu::Impl {
     // and scale planes of K and V (the Q4 planes are bytes of two codes, carried in the same int8_t pointers); F16 uses kc / vc.
     struct Kv {
         KvFormat fmt = KvFormat::F16;
+        int resident_pages = 0;  // 0 or == pool_pages: all pages in VRAM (default fast path)
         std::vector<int8_t*> kq, vq;
         std::vector<uint16_t*> ks, vs;
+        // Mapped pinned host tier for page id >= resident_pages (Q8 host-paged KV streaming).
+        std::vector<int8_t*> hkq, hvq;
+        std::vector<uint16_t*> hks, hvs;
+        std::vector<void*> host_allocs;
     } kv;
     std::unique_ptr<kv::PagePool> pool;  // the page tables of every slot, refcounts, copy on write (host side)
     int pool_pages = 0;
     static constexpr int kMaxSlots = 64;
     int n_chunks() const { return (n_ctx + kv::kPagePositions - 1) / kv::kPagePositions; }
     KvPlanes pool_planes(KvFormat f, int pages) const;  // one layer's planes for `pages` pages
-    bool alloc_kv(KvFormat f, int pages);  // the pool's planes in format f, zeroed (kv.fmt = f, pool_pages = pages, the pool starts
+    bool alloc_kv(KvFormat f, int pages, int resident_pages = 0);  // the pool's planes in format f, zeroed (kv.fmt = f, pool_pages = pages, the pool starts
                                            // empty); false with nothing left allocated
     void free_kv();                        // the pool's planes go (the pointers become null)
     void drop_graphs();                    // every captured decode and T-row graph of the live slot (they bake the pointers in)

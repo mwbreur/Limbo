@@ -17,21 +17,26 @@ const int* Gpu::Impl::pt() const { return st.slots.empty() ? nullptr : st.slots[
 void Gpu::Impl::page_copy(int dst, int src) {
     ++n_page_copies;
     const KvPlanes pg = kv_planes(kv.fmt, 256, 256, c.n_head_kv, c.hd);
-    auto cp = [&](void* base, uint64_t bytes) {
-        if (!base || !bytes) return;
-        uint8_t* b = static_cast<uint8_t*>(base);
-        cudaMemcpyAsync(b + uint64_t(dst) * bytes, b + uint64_t(src) * bytes, bytes, cudaMemcpyDeviceToDevice, stream);
+    const int rp = kv.resident_pages;
+    auto cp = [&](void* vbase, void* hbase, uint64_t bytes) {
+        if (!vbase || !bytes) return;
+        const bool dh = (rp > 0 && hbase && dst >= rp);
+        const bool sh = (rp > 0 && hbase && src >= rp);
+        uint8_t* dptr = static_cast<uint8_t*>(dh ? hbase : vbase) + uint64_t(dh ? dst - rp : dst) * bytes;
+        uint8_t* sptr = static_cast<uint8_t*>(sh ? hbase : vbase) + uint64_t(sh ? src - rp : src) * bytes;
+        const cudaMemcpyKind kind = (!dh && !sh) ? cudaMemcpyDeviceToDevice : cudaMemcpyDefault;
+        cudaMemcpyAsync(dptr, sptr, bytes, kind, stream);
     };
     for (size_t l = 0; l < L.size(); ++l) {
         if (!L[l].full) continue;
         if (kv.fmt == KvFormat::F16) {
-            cp(kc[l], pg.k);
-            cp(vc[l], pg.v);
+            cp(kc[l], nullptr, pg.k);
+            cp(vc[l], nullptr, pg.v);
         } else {
-            cp(kv.kq[l], pg.k);
-            cp(kv.vq[l], pg.v);
-            cp(kv.ks[l], pg.ks);
-            cp(kv.vs[l], pg.vs);
+            cp(kv.kq[l], kv.hkq[l], pg.k);
+            cp(kv.vq[l], kv.hvq[l], pg.v);
+            cp(kv.ks[l], kv.hks[l], pg.ks);
+            cp(kv.vs[l], kv.hvs[l], pg.vs);
         }
     }
 }

@@ -31,6 +31,8 @@ size_t attn_scratch_floats(int T, int n_head, int n_top, int kp);
 bool attention_rows(const float* q, const __half* kc, const __half* vc, const float* qfull, float* out, float* scratch,
                     const int32_t* sel, const int* pos0, const int* pt, int vpitch, int T, int kp, int n_top, int n_head,
                     int n_kv, float scale, cudaStream_t s, const int8_t* kq = nullptr, const uint16_t* ks = nullptr,
-                    const int8_t* vq = nullptr, const uint16_t* vs = nullptr);
+                    const int8_t* vq = nullptr, const uint16_t* vs = nullptr, int res_pages = 0,
+                    const int8_t* hkq = nullptr, const uint16_t* hks = nullptr, const int8_t* hvq = nullptr,
+                    const uint16_t* hvs = nullptr);
 
 }  // namespace limbo::cuda::qsa

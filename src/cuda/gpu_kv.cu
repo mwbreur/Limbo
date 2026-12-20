@@ -2,6 +2,7 @@
 // src/cuda/gpu_kv.cu — the K/V pool's planes in each format (F16, Q8, Q4), their allocation and the format switch.
 // Layouts: include/limbo/cuda/kv.hpp; the pages and slots on top: gpu_pages.cu, gpu_state.cu.
 #include <algorithm>
+#include <cstring>
 
 #include "gpu_impl.hpp"
 #include "limbo/cuda/kv.hpp"
@@ -80,15 +81,22 @@ uint64_t Gpu::Impl::page_bytes(KvFormat f) const {
     return n_full * kv_planes(f, 256, 256, c.n_head_kv, c.hd).total();
 }
 
-uint64_t Gpu::Impl::kv_bytes(KvFormat f) const { return page_bytes(f) * static_cast<uint64_t>(pool_pages); }
+uint64_t Gpu::Impl::kv_bytes(KvFormat f) const {
+    const int vpages = (kv.resident_pages > 0 && kv.resident_pages < pool_pages) ? kv.resident_pages : pool_pages;
+    return page_bytes(f) * static_cast<uint64_t>(vpages);
+}
 
 uint64_t Gpu::kv_cache_bytes(KvFormat f) const { return p_->kv_bytes(f); }
 
 uint64_t Gpu::kv_page_bytes(KvFormat f) const { return p_->page_bytes(f); }
 
 int Gpu::pool_pages() const { return p_->pool_pages; }
+int Gpu::resident_pages() const {
+    const int r = p_->kv.resident_pages;
+    return (r > 0 && r < p_->pool_pages) ? r : p_->pool_pages;
+}
 
-bool Gpu::Impl::alloc_kv(KvFormat f, int pages) {
+bool Gpu::Impl::alloc_kv(KvFormat f, int pages, int resident_pages) {
     const size_t n = L.size();
     kc.assign(n, nullptr);
     vc.assign(n, nullptr);
@@ -96,9 +104,29 @@ bool Gpu::Impl::alloc_kv(KvFormat f, int pages) {
     kv.vq.assign(n, nullptr);
     kv.ks.assign(n, nullptr);
     kv.vs.assign(n, nullptr);
+    kv.hkq.assign(n, nullptr);
+    kv.hvq.assign(n, nullptr);
+    kv.hks.assign(n, nullptr);
+    kv.hvs.assign(n, nullptr);
+    kv.host_allocs.clear();
     kv.fmt = f;
     pool_pages = pages;
-    const KvPlanes pl = pool_planes(f, pages);
+    const bool split = (f == KvFormat::Q8 && resident_pages > 0 && resident_pages < pages);
+    const int vpages = split ? resident_pages : pages;
+    const int hpages = split ? (pages - resident_pages) : 0;
+    kv.resident_pages = split ? resident_pages : 0;
+    const KvPlanes pl = pool_planes(f, vpages);
+    const KvPlanes hpl = pool_planes(f, hpages);
+    auto halloc = [&](uint64_t bytes, auto** dptr_out) -> bool {
+        void* hp = nullptr;
+        if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) != cudaSuccess || !hp) return false;
+        std::memset(hp, 0, bytes);
+        void* dp = nullptr;
+        if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) { cudaFreeHost(hp); return false; }
+        kv.host_allocs.push_back(hp);
+        *dptr_out = static_cast<std::remove_pointer_t<decltype(dptr_out)>>(dp);
+        return true;
+    };
     for (size_t l = 0; l < n; ++l) {
         if (!L[l].full) continue;
         bool ok;
@@ -112,6 +140,10 @@ bool Gpu::Impl::alloc_kv(KvFormat f, int pages) {
             kv.ks[l] = dalloc<uint16_t>(pl.ks / 2);
             kv.vs[l] = dalloc<uint16_t>(pl.vs / 2);
             ok = kv.kq[l] && kv.vq[l] && kv.ks[l] && kv.vs[l];
+            if (ok && split) {
+                ok = halloc(hpl.k, &kv.hkq[l]) && halloc(hpl.v, &kv.hvq[l]) &&
+                     halloc(hpl.ks, &kv.hks[l]) && halloc(hpl.vs, &kv.hvs[l]);
+            }
         }
         if (!ok) {
             cudaGetLastError();
@@ -147,7 +179,8 @@ void Gpu::Impl::free_kv() {
         }
         cudaFree(q);
     };
-    const KvPlanes pl = pool_planes(kv.fmt, pool_pages);
+    const int vpages = (kv.resident_pages > 0 && kv.resident_pages < pool_pages) ? kv.resident_pages : pool_pages;
+    const KvPlanes pl = pool_planes(kv.fmt, vpages);
     for (size_t l = 0; l < L.size(); ++l) {
         if (l < kc.size()) drop(kc[l], pl.k);
         if (l < vc.size()) drop(vc[l], pl.v);
@@ -162,6 +195,13 @@ void Gpu::Impl::free_kv() {
     std::fill(kv.vq.begin(), kv.vq.end(), nullptr);
     std::fill(kv.ks.begin(), kv.ks.end(), nullptr);
     std::fill(kv.vs.begin(), kv.vs.end(), nullptr);
+    for (void* hp : kv.host_allocs) if (hp) cudaFreeHost(hp);
+    kv.host_allocs.clear();
+    std::fill(kv.hkq.begin(), kv.hkq.end(), nullptr);
+    std::fill(kv.hvq.begin(), kv.hvq.end(), nullptr);
+    std::fill(kv.hks.begin(), kv.hks.end(), nullptr);
+    std::fill(kv.hvs.begin(), kv.hvs.end(), nullptr);
+    kv.resident_pages = 0;
 }
 
 void Gpu::Impl::drop_graphs() {
@@ -192,7 +232,7 @@ void Gpu::Impl::drop_graphs() {
     }
 }
 
-bool Gpu::set_pool(KvFormat f, int pages) {
+bool Gpu::set_pool(KvFormat f, int pages, int resident_pages) {
     Impl& I = *p_;
     if (pages < 1) return false;
     // qwen4exp's attention reads an f16 or a Q8 pool (gpu_backend.cu fixes the format before the slab is sized).
@@ -203,9 +243,10 @@ bool Gpu::set_pool(KvFormat f, int pages) {
     // Nothing to keep: the old planes go before the new ones are made (never both at once), every slot's pages are gone.
     const KvFormat old = I.kv.fmt;
     const int old_pages = I.pool_pages;
+    const int old_res = I.kv.resident_pages;
     I.drop_graphs();
     I.free_kv();
-    const bool ok = I.alloc_kv(f, pages) || I.alloc_kv(old, old_pages);
+    const bool ok = I.alloc_kv(f, pages, resident_pages) || I.alloc_kv(old, old_pages, old_res);
     I.drop_graphs();
     I.state_sizes();
     reset();

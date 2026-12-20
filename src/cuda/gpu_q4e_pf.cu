@@ -812,7 +812,8 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                     for (int k0 = 0; k0 < total; k0 += kWin) {
                         const int rows = std::min(kWin, (total - k0 + 63) / 64 * 64);
                         ops::kv_expand_window(I.kv.kq[L], I.kv.ks[L], I.kv.vq[L], I.kv.vs[L], reinterpret_cast<__half*>(qpf.kwin),
-                                              reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt);
+                                              reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt,
+                                              I.kv.resident_pages, I.kv.hkq[L], I.kv.hks[L], I.kv.hvq[L], I.kv.hvs[L]);
                         const int flags = (k0 == 0 ? 1 : 0) | (k0 + kWin >= total ? 2 : 0);
                         ops::attention_rows_window(qpf.qbuf, reinterpret_cast<const __half*>(qpf.kwin), reinterpret_cast<const __half*>(qpf.vwin),
                                                    qpf.qfull, qpf.attn, pos0 + b0, nd, k0, rows, kWin, cc.n_head, cc.n_head_kv, cc.hd,
@@ -830,7 +831,9 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                                              qpf.qfull + size_t(g0) * 2 * qw, qpf.attn + size_t(g0) * qw, qpf.qscr, qpf.qsel,
                                              pv + g0, pt, 0, G, kp, n_top, cc.n_head, cc.n_head_kv, attn_scale, s,
                                              q8 ? I.kv.kq[L] : nullptr, q8 ? I.kv.ks[L] : nullptr, q8 ? I.kv.vq[L] : nullptr,
-                                             q8 ? I.kv.vs[L] : nullptr))
+                                             q8 ? I.kv.vs[L] : nullptr, q8 ? I.kv.resident_pages : 0,
+                                             q8 ? I.kv.hkq[L] : nullptr, q8 ? I.kv.hks[L] : nullptr,
+                                             q8 ? I.kv.hvq[L] : nullptr, q8 ? I.kv.hvs[L] : nullptr))
                         return false;
                 }
                 fmark(3);

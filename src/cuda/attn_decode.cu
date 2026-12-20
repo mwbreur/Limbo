@@ -395,7 +395,8 @@ __global__ void __launch_bounds__(256)
 __global__ void attn_prep_q8_kernel(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn,
                                     float* q_out, int8_t* kq, uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0_dev, const int* pt,
                                     double eps, double base, int rope_dim, int n_head, int n_head_kv, int hd,
-                                    const int* rope3, int rope_shift) {
+                                    const int* rope3, int rope_shift,
+                                    int res_pages, int8_t* hkq, uint16_t* hks, int8_t* hvq, uint16_t* hvs) {
     __shared__ double sm[32];
     __shared__ float sv[256];
     __shared__ float s_inv;
@@ -432,16 +433,22 @@ __global__ void attn_prep_q8_kernel(const float* qfull, const float* kbuf, const
         __syncthreads();
         uint16_t dh;
         const int8_t q = kv_quant_lane(rope_elem_m(sv, d, rp0, rp1, rp2, base, rope_dim), &dh);
-        const int64_t row = page_pos(pt, pos) * n_head_kv + kh;
-        kq[row * hd + d] = q;
-        if ((d & 31) == 0) ks[row * (hd / kKvBlock) + (d >> 5)] = dh;
+        const int pg = pt ? pt[pos >> 8] : (pos >> 8);
+        const bool oh = (res_pages > 0 && pg >= res_pages && hkq != nullptr);
+        const int64_t ppos = static_cast<int64_t>(oh ? (pg - res_pages) : pg) * 256 + (pos & 255);
+        const int64_t row = ppos * n_head_kv + kh;
+        (oh ? hkq : kq)[row * hd + d] = q;
+        if ((d & 31) == 0) (oh ? hks : ks)[row * (hd / kKvBlock) + (d >> 5)] = dh;
     } else {
         const int vh = b - n_head - n_head_kv;
         uint16_t dh;
         const int8_t q = kv_quant_lane(vbuf[t * kvw + static_cast<int64_t>(vh) * hd + d], &dh);
-        const int64_t row = page_pos(pt, pos) * n_head_kv + vh;
-        vq[row * hd + d] = q;
-        if ((d & 31) == 0) vs[row * (hd / kKvBlock) + (d >> 5)] = dh;
+        const int pg = pt ? pt[pos >> 8] : (pos >> 8);
+        const bool oh = (res_pages > 0 && pg >= res_pages && hvq != nullptr);
+        const int64_t ppos = static_cast<int64_t>(oh ? (pg - res_pages) : pg) * 256 + (pos & 255);
+        const int64_t row = ppos * n_head_kv + vh;
+        (oh ? hvq : vq)[row * hd + d] = q;
+        if ((d & 31) == 0) (oh ? hvs : vs)[row * (hd / kKvBlock) + (d >> 5)] = dh;
     }
 }
 
@@ -460,7 +467,9 @@ template <int G, int GR = G>  // head slots per KV head: 8 (rung 1) or 12 (qwen4
 __global__ void __launch_bounds__(256, 2)
     attn_part_q8_kernel(const float* __restrict__ q, const int8_t* __restrict__ kq, const uint16_t* __restrict__ ks,
                         const int8_t* __restrict__ vq, const uint16_t* __restrict__ vs, float* po, float* pml, const int* pos0_dev,
-                        int n_chunks_max, const int* pt, float scale, int n_head, int n_head_kv) {
+                        int n_chunks_max, const int* pt, float scale, int n_head, int n_head_kv,
+                        int res_pages, const int8_t* __restrict__ hkq, const uint16_t* __restrict__ hks,
+                        const int8_t* __restrict__ hvq, const uint16_t* __restrict__ hvs) {
     __shared__ __align__(16) float s_pt[kCH][G];  // scores, then probabilities: [position][head]
     const int t = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;   // rows fastest: a chunk's rows run together and share it in L2
     const int grp = n_head / n_head_kv;  // query heads per KV head (<= G; the slots past it are zero and not written)
@@ -468,7 +477,10 @@ __global__ void __launch_bounds__(256, 2)
     const int start = c * kCH;
     if (start > pos) return;
     const int len = min(kCH, pos + 1 - start);
-    const int pbase = (pt ? pt[c] : c) * kCH;
+    const int pg = pt ? pt[c] : c;
+    const bool on_host = (res_pages > 0 && pg >= res_pages && hkq != nullptr);
+    if (on_host) { kq = hkq; ks = hks; vq = hvq; vs = hvs; }
+    const int pbase = (on_host ? (pg - res_pages) : pg) * kCH;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t nbl = kHD / kKvBlock;  // scales per row
 
@@ -1093,10 +1105,11 @@ bool attention(const float* q, const __half* kcache, const __half* vcache, const
 
 void attn_prep_q8(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out, int8_t* kq,
                   uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0, int T, double eps, double rope_base, int rope_dim, int n_head,
-                  int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift) {
+                  int n_head_kv, int hd, cudaStream_t s, const int* pt, const int* rope3, int rope_shift,
+                  int res_pages, int8_t* hkq, uint16_t* hks, int8_t* hvq, uint16_t* hvs) {
     const dim3 grid(static_cast<unsigned>(n_head + 2 * n_head_kv), static_cast<unsigned>(T));
     attn_prep_q8_kernel<<<grid, hd, 0, s>>>(qfull, kbuf, vbuf, qn, kn, q_out, kq, ks, vq, vs, pos0, pt, eps, rope_base, rope_dim, n_head,
-                                           n_head_kv, hd, rope3, rope_shift);
+                                           n_head_kv, hd, rope3, rope_shift, res_pages, hkq, hks, hvq, hvs);
 }
 
 // Tensor-core split flash-decode over a Q8 / Q4 pool: partials per span of kTcSpan keys, merged by the combine kernel.
@@ -1118,21 +1131,22 @@ static bool attention_tc(const float* q, const int8_t* kq, const uint16_t* ks, c
 
 bool attention_q8(const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, const float* qfull, float* out,
                   float* scratch, const int* pos0, int T, int max_ctx, int n_head, int n_head_kv, int hd, float scale, cudaStream_t s,
-                  const int* pt) {
+                  const int* pt, int res_pages,
+                  const int8_t* hkq, const uint16_t* hks, const int8_t* hvq, const uint16_t* hvs) {
     const int grp = n_head / n_head_kv;
     // groups of 8 (rung 1) and 12 (qwen4exp: two bands of 8 in the scorer)
     if (hd != kHD || n_head_kv <= 0 || n_head % n_head_kv != 0 || grp > kGMax || T < 1 || T > kMaxRows) return false;
-    if (tc_on() && grp <= 8) return attention_tc<false>(q, kq, ks, vq, vs, qfull, out, scratch, pos0, T, max_ctx, n_head, n_head_kv, scale, s, pt);
+    if (tc_on() && grp <= 8 && res_pages == 0) return attention_tc<false>(q, kq, ks, vq, vs, qfull, out, scratch, pos0, T, max_ctx, n_head, n_head_kv, scale, s, pt);
     const int nc = (max_ctx + kCH - 1) / kCH;
     float* po = scratch;
     float* pml = scratch + static_cast<size_t>(T) * n_head * nc * kHD;
     const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(nc));
     if (grp == 6)
-        attn_part_q8_kernel<8, 6><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv);
+        attn_part_q8_kernel<8, 6><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs);
     else if (grp <= 8)
-        attn_part_q8_kernel<8><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv);
+        attn_part_q8_kernel<8><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs);
     else
-        attn_part_q8_kernel<12><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv);
+        attn_part_q8_kernel<12><<<grid, 256, 0, s>>>(q, kq, ks, vq, vs, po, pml, pos0, nc, pt, scale, n_head, n_head_kv, res_pages, hkq, hks, hvq, hvs);
     attn_combine_kernel<<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, static_cast<size_t>(nc) * sizeof(float), s>>>(
         po, pml, qfull, out, pos0, nc, n_head);
     return cudaGetLastError() == cudaSuccess;

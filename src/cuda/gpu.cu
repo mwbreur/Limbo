@@ -162,7 +162,7 @@ static std::string geometry_refusal(const Cfg& c, int n_ctx, bool dense, bool q4
 // GEOMETRY-REFUSAL-END
 
 std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err, KvFormat kv_fmt, int pool_pages,
-                               bool q4e_mtp, int slots, int max_ctx_arg) {
+                               bool q4e_mtp, int slots, int max_ctx_arg, int kv_resident) {
     std::unique_ptr<Gpu> g(new Gpu());
     g->p_ = std::make_unique<Impl>();
     Impl& I = *g->p_;
@@ -819,7 +819,8 @@ std::unique_ptr<Gpu> Gpu::open(const model::Model& m, int n_ctx, uint64_t min_fr
         // sparse indexer's pool and the split-decode partials, ~3 KiB a position; and the MTP block
         {
             const KvFormat pf_fmt = kv_fmt == KvFormat::Q8 ? KvFormat::Q8 : KvFormat::F16;
-            const uint64_t ctx_b = uint64_t(n_ctx + 512) * (I.page_bytes(pf_fmt) / 256 + 3072);
+            const int kv_res_pos = (kv_resident > 0 && pf_fmt == KvFormat::Q8) ? std::min(n_ctx, kv_resident) : n_ctx;
+            const uint64_t ctx_b = uint64_t(kv_res_pos + 512) * (I.page_bytes(pf_fmt) / 256) + uint64_t(n_ctx + 512) * 3072;
             vram_budget = vram_budget > ctx_b ? vram_budget - ctx_b : 0;
             uint64_t pf = 0;
             // the MTP layer beside the slab (its tensors, its K/V and rows), from an external file or built-in blk.<mtp_layer>

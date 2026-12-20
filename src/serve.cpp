@@ -2425,7 +2425,7 @@ void usage(const MainSpec& spec) {
                  "                   [--api-key KEY (repeatable; /health stays open, the rest wants Authorization: Bearer KEY)]\n"
                  "                   [--checkpoints N (shared; default 8, two per slot if more)] [--checkpoint-gap N (0: automatic)] [--preserve-thinking on|off]\n"
                  "                   [--slots auto|N (requests served side by side, as many as fit up to 8; aliases --parallel -np --sessions)] [--vram-reserve-mib 256]%s\n",
-                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4] [--prefill-planes 2] [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)] [--max-ctx N (the context cap the geometry check allows; default 262144)]" : "");
+                 spec.prog, spec.gpu ? " [--min-free-gb G]\n                   [--kv auto|f16|q8|q4] [--kv-resident N (Q8 VRAM positions; 0: all)] [--prefill-planes 2] [--spec auto|mtp|ngram|dflash|dspark|off] [--ngram-n N] [--ngram-max K] [--draft-model DIR|FILE|none (default: the zoo's drafter for this model)] [--draft-quant auto|native|q8|bf16]\n                   [--draft-vocab N] [--draft-k K] [--loopcd-omega OMEGA (0..4; 0: off)] [--loopcd-ref-iter K (default: 1)] [--max-ctx N (the context cap the geometry check allows; default 262144)]" : "");
 }
 
 }  // namespace
@@ -2472,6 +2472,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         else if (is("--presence-penalty") && (v = val())) presence_penalty = std::clamp(std::atof(v), -2.0, 2.0);
         else if (spec.gpu && is("--min-free-gb") && (v = val())) o.min_free_gb = std::atof(v);
         else if (spec.gpu && is("--kv") && (v = val())) o.kv = v;
+        else if (spec.gpu && is("--kv-resident") && (v = val())) o.kv_resident = std::atoi(v);
         else if (spec.gpu && is("--max-ctx") && (v = val())) o.max_ctx = std::atoi(v);  // 0: use LIMBO_MAX_CTX / the 262144 default
         else if (spec.gpu && is("--prefill-planes") && (v = val())) o.prefill_planes = std::atoi(v);
         else if (spec.gpu && is("--spec") && (v = val())) o.spec = v;
@@ -2528,7 +2529,7 @@ int run_main(int argc, char** argv, const MainSpec& spec) {
         std::fprintf(stderr, "%s: --loopcd-ref-iter takes a loop iteration of at least 1, not %d\n", spec.prog, o.loopcd_ref_iter);
         return 2;
     }
-    if (!have_model || o.ngram_n < 0 || o.ngram_n == 1 || o.ngram_n > 64 || o.ngram_max < 0 || o.ngram_max > 7 || (o.ctx > 0 && o.ctx < 16) || (o.ctx == 0 && !spec.gpu) || o.threads < 1 || o.port < 0 || o.port > 65535 || o.min_free_gb < 0 || (spec.gpu && o.max_ctx < 0) || o.cfg.checkpoints < 0 ||
+    if (!have_model || o.ngram_n < 0 || o.ngram_n == 1 || o.ngram_n > 64 || o.ngram_max < 0 || o.ngram_max > 7 || (o.ctx > 0 && o.ctx < 16) || (o.ctx == 0 && !spec.gpu) || o.threads < 1 || o.port < 0 || o.port > 65535 || o.min_free_gb < 0 || (spec.gpu && (o.max_ctx < 0 || o.kv_resident < 0)) || o.cfg.checkpoints < 0 ||
         o.cfg.checkpoints > 4096 || o.cfg.checkpoint_gap < 0 || o.cfg.slots < 1 || o.cfg.slots > 64 || o.cfg.vram_reserve_mib < 0 || o.draft_k < 0 || o.draft_k > 7 || o.draft_vocab < 0 ||
         (o.draft_quant != "q8" && o.draft_quant != "bf16" && o.draft_quant != "native" && o.draft_quant != "auto")) {
         usage(spec);

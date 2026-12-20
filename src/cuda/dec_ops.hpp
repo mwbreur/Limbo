@@ -51,10 +51,12 @@ bool attention(const float* q, const __half* kcache, const __half* vcache, const
 // [pos][kv head][8] half. attn_prep_q8 quantises the K and V of positions *pos0 + t; attention_q8 reads them (the combine is shared).
 void attn_prep_q8(const float* qfull, const float* kbuf, const float* vbuf, const float* qn, const float* kn, float* q_out, int8_t* kq,
                   uint16_t* ks, int8_t* vq, uint16_t* vs, const int* pos0, int T, double eps, double rope_base, int rope_dim, int n_head,
-                  int n_head_kv, int hd, cudaStream_t s, const int* pt = nullptr, const int* rope3 = nullptr, int rope_shift = 0);
+                  int n_head_kv, int hd, cudaStream_t s, const int* pt = nullptr, const int* rope3 = nullptr, int rope_shift = 0,
+                  int res_pages = 0, int8_t* hkq = nullptr, uint16_t* hks = nullptr, int8_t* hvq = nullptr, uint16_t* hvs = nullptr);
 bool attention_q8(const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, const float* qfull, float* out,
                   float* scratch, const int* pos0, int T, int max_ctx, int n_head, int n_head_kv, int hd, float scale, cudaStream_t s,
-                  const int* pt = nullptr);
+                  const int* pt = nullptr, int res_pages = 0,
+                  const int8_t* hkq = nullptr, const uint16_t* hks = nullptr, const int8_t* hvq = nullptr, const uint16_t* hvs = nullptr);
 
 // The same over a Q4 cache: K and V rows (both rotated) [pos][kv head][128] bytes of nibbles with Q8's scale planes. attn_prep_q4
 // writes the rotated query (q_out) beside the quantised K and V; attention_q4 scores it against the rotated keys and rotates the

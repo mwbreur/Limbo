@@ -2839,7 +2839,8 @@ void Gpu::Impl::q4e_prep(int l, const float* qfull, const float* kbuf, const flo
     const size_t L = size_t(l);
     if (kv.fmt == KvFormat::Q8)
         dec::attn_prep_q8(qfull, kbuf, vsrc, qn, kn, qbuf, kv.kq[L], kv.ks[L], kv.vq[L], kv.vs[L], pos_dev, T, cc.eps, cc.rope_base,
-                          cc.rope_dim, cc.n_head, cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_);
+                          cc.rope_dim, cc.n_head, cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_,
+                          kv.resident_pages, kv.hkq[L], kv.hks[L], kv.hvq[L], kv.hvs[L]);
     else
         dec::attn_prep(qfull, kbuf, vsrc, qn, kn, qbuf, kc[L], vc[L], pos_dev, T, 0, cc.eps, cc.rope_base, cc.rope_dim, cc.n_head,
                        cc.n_head_kv, cc.hd, stream, pt(), rope3, rope_shift_);
@@ -2851,7 +2852,7 @@ bool Gpu::Impl::q4e_attend(int l, const float* qbuf, const float* qfull, float* 
     const float scale = static_cast<float>(1.0 / std::sqrt(double(cc.hd)));
     if (kv.fmt == KvFormat::Q8)
         return dec::attention_q8(qbuf, kv.kq[L], kv.ks[L], kv.vq[L], kv.vs[L], qfull, attn, scr, pos_dev, T, n_ctx, cc.n_head,
-                                 cc.n_head_kv, cc.hd, scale, stream, pt());
+                                 cc.n_head_kv, cc.hd, scale, stream, pt(), kv.resident_pages, kv.hkq[L], kv.hks[L], kv.hvq[L], kv.hvs[L]);
     return dec::attention(qbuf, kc[L], vc[L], qfull, attn, scr, pos_dev, T, n_ctx, 0, cc.n_head, cc.n_head_kv, cc.hd, scale, stream,
                           pt());
 }
@@ -2882,7 +2883,9 @@ bool Gpu::Impl::q4e_qsa(int l, const float* mixed, int x_stride, int T, int pos0
     const bool q8 = kv.fmt == KvFormat::Q8;
     if (!qsa::attention_rows(qbuf, q8 ? nullptr : kc[size_t(l)], q8 ? nullptr : vc[size_t(l)], qfull, attn, qsa.scr, qsa.sel, pos_dev,
                              pt(), 0, T, kp, n_top, cc.n_head, cc.n_head_kv, scale, s, q8 ? kv.kq[size_t(l)] : nullptr,
-                             q8 ? kv.ks[size_t(l)] : nullptr, q8 ? kv.vq[size_t(l)] : nullptr, q8 ? kv.vs[size_t(l)] : nullptr))
+                             q8 ? kv.ks[size_t(l)] : nullptr, q8 ? kv.vq[size_t(l)] : nullptr, q8 ? kv.vs[size_t(l)] : nullptr,
+                             q8 ? kv.resident_pages : 0, q8 ? kv.hkq[size_t(l)] : nullptr, q8 ? kv.hks[size_t(l)] : nullptr,
+                             q8 ? kv.hvq[size_t(l)] : nullptr, q8 ? kv.hvs[size_t(l)] : nullptr))
         return false;
     *sparse = true;
     return true;

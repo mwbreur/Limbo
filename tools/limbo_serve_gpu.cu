@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
         }
         limbo::cuda::GpuOptions plan;
         plan.want = o.kv;
+        plan.kv_resident = o.kv_resident;
         plan.slots = o.cfg.slots;
         plan.checkpoints = std::min(o.cfg.checkpoints, 2);  // what serve::Service keeps per slot before it adds a second
         plan.reserve = static_cast<uint64_t>(std::max(0, o.cfg.vram_reserve_mib)) << 20;

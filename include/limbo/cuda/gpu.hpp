@@ -64,7 +64,8 @@ public:
     // step's workspace is sized for them, and a model that fills the card with experts leaves their state's room free.
     // max_ctx: the context cap of the geometry check (0: LIMBO_MAX_CTX, else 262144).
     static std::unique_ptr<Gpu> open(const model::Model& m, int n_ctx, uint64_t min_free_bytes, std::string* err,
-                                     KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true, int slots = 1, int max_ctx = 0);
+                                     KvFormat kv = KvFormat::F16, int pool_pages = 0, bool q4e_mtp = true, int slots = 1, int max_ctx = 0,
+                                     int kv_resident = 0);
     ~Gpu();
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
@@ -111,8 +112,9 @@ public:
     uint64_t kv_page_bytes(KvFormat f) const;   // one page of 256 positions in format f, every full-attention layer
     // Re-makes the pool empty in format f with `pages` pages (the old planes are freed first; every slot's pages are gone, the
     // live slot's state is reset). False with the old pool kept when the new one does not fit.
-    bool set_pool(KvFormat f, int pages);
+    bool set_pool(KvFormat f, int pages, int resident_pages = 0);
     int pool_pages() const;
+    int resident_pages() const;
     // Allocates now the scratch the first prefill and the first step would allocate (the batched prefill's buffers, the split
     // flash-decode's partials), so cudaMemGetInfo tells the truth before slots and snapshot slots are sized.
     bool reserve_scratch();

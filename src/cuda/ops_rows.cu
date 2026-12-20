@@ -671,10 +671,15 @@ __global__ void moe_combine_rows_kernel(float* x, const float* dn, const int32_t
 // rotated back).
 template <bool Q4>
 __global__ void kv_expand_kernel(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw,
-                                 int k0, int valid_end, int n_head_kv, int wp, const int* pt) {
+                                 int k0, int valid_end, int n_head_kv, int wp, const int* pt,
+                                 int res_pages = 0, const int8_t* hkq = nullptr, const uint16_t* hks = nullptr,
+                                 const int8_t* hvq = nullptr, const uint16_t* hvs = nullptr) {
     __shared__ float s_rot[256];
     const int d = threadIdx.x, kh = blockIdx.y, p0 = blockIdx.x * 32;
-    const int64_t pb = pool_pos(pt, k0 + p0);  // the 32 positions of a block share a page (k0 and p0 are multiples of 32)
+    const int pg = pt ? pt[(k0 + p0) >> 8] : ((k0 + p0) >> 8);
+    const bool oh = (!Q4 && res_pages > 0 && pg >= res_pages && hkq != nullptr);
+    if constexpr (!Q4) { if (oh) { kq = hkq; ks = hks; vq = hvq; vs = hvs; } }
+    const int64_t pb = static_cast<int64_t>(oh ? (pg - res_pages) : pg) * 256 + ((k0 + p0) & 255);  // the 32 positions of a block share a page (k0 and p0 are multiples of 32)
     __half h[32];
 #pragma unroll
     for (int p = 0; p < 32; ++p) {
@@ -848,9 +853,11 @@ void attention_rows_window(const float* q, const __half* kwin, const __half* vwi
 }
 
 void kv_expand_window(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw, int k0,
-                      int n_rows, int valid_end, int n_head_kv, int wp, cudaStream_t s, const int* pt) {
+                      int n_rows, int valid_end, int n_head_kv, int wp, cudaStream_t s, const int* pt,
+                      int res_pages, const int8_t* hkq, const uint16_t* hks, const int8_t* hvq, const uint16_t* hvs) {
     kv_expand_kernel<false><<<dim3(static_cast<unsigned>(n_rows / 32), static_cast<unsigned>(n_head_kv)), 256, 0, s>>>(kq, ks, vq, vs, kw, vw, k0,
-                                                                                                                 valid_end, n_head_kv, wp, pt);
+                                                                                                                 valid_end, n_head_kv, wp, pt,
+                                                                                                                 res_pages, hkq, hks, hvq, hvs);
 }
 
 void kv_expand_window_q4(const int8_t* kq, const uint16_t* ks, const int8_t* vq, const uint16_t* vs, __half* kw, __half* vw, int k0,

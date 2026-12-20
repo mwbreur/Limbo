@@ -85,7 +85,7 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) b->device_ = prop.name;
     // a two-page pool: the real one is sized once the budget is known; the q4e slab leaves the MTP block's room only if it loads
-    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx);
+    b->gpu_ = Gpu::open(*b->model_, n_ctx, min_free_bytes, err, q4e ? q4e_fmt : KvFormat::Q4, 2, use_mtp, std::max(1, plan.slots), plan.max_ctx, plan.kv_resident);
     if (!b->gpu_) return nullptr;
     b->n_ctx_ = n_ctx;
     {
@@ -125,7 +125,12 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
         const int ck = std::max(0, plan.checkpoints);
         const int want = std::max(1, plan.slots);
         const int want_pages = (n_ctx + 255) / 256 + want;
-        auto pool_b = [&](KvFormat f, int pages) { return g.kv_page_bytes(f) * uint64_t(pages); };
+        const bool kv_spill = (plan.kv_resident > 0 && q4e && q4e_fmt == KvFormat::Q8);
+        const int res_pages_cap = kv_spill ? std::min(want_pages, (plan.kv_resident + 255) / 256 + want) : 0;
+        auto pool_b = [&](KvFormat f, int pages) {
+            const int vp = (kv_spill && f == KvFormat::Q8) ? std::min(pages, res_pages_cap) : pages;
+            return g.kv_page_bytes(f) * uint64_t(vp);
+        };
         auto others = [&](int slots) { return uint64_t(slots - 1) * slot_b + uint64_t(slots) * uint64_t(ck) * snap; };
         const uint64_t mtp = use_mtp ? mtp_bytes_estimate(*b->model_, n_ctx) : 0;
         const bool batched = want > 1 && !g.is_q4e();
@@ -198,7 +203,8 @@ std::unique_ptr<GpuBackend> GpuBackend::open(const std::vector<std::string>& sha
             }
             slots = 1;
         }
-        if ((pick != g.kv_format() || pages != g.pool_pages()) && !g.set_pool(pick, pages)) {
+        const int res_pg = (kv_spill && pick == KvFormat::Q8 && res_pages_cap < pages) ? res_pages_cap : 0;
+        if ((pick != g.kv_format() || pages != g.pool_pages() || res_pg != (g.resident_pages() < g.pool_pages() ? g.resident_pages() : 0)) && !g.set_pool(pick, pages, res_pg)) {
             if (err) *err = "cannot allocate the K/V pool";
             cudaGetLastError();
             return nullptr;
