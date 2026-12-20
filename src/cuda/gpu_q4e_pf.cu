@@ -430,6 +430,53 @@ struct GdnClock {
 GdnClock g_gdn_clock;
 }  // namespace
 
+// y[t][h] = W_q8[h] . x[t] for hc = 4, reading x once for all 4 rows (W is ~35 KiB, stays in L1/L2).
+__global__ void __launch_bounds__(256) hc_inject_q8_k(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                                      int xs, float* __restrict__ y, int n_in, int T) {
+    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (t >= T) return;
+    const int nb = n_in >> 5;
+    const uint64_t rb = uint64_t(nb) * 34ull;
+    const float* xr = x + size_t(t) * size_t(xs);
+    float acc[4] = {};
+    for (int b = tid; b < nb; b += 256) {
+        const float4* xf = reinterpret_cast<const float4*>(xr + (b << 5));
+        float4 xv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) xv[j] = xf[j];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint8_t* bp = W + uint64_t(h) * rb + uint64_t(b) * 34ull;
+            const float d = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(bp)));
+            const int8_t* q = reinterpret_cast<const int8_t*>(bp + 2);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sum = fmaf(float(q[4 * j + 0]), xv[j].x, sum);
+                sum = fmaf(float(q[4 * j + 1]), xv[j].y, sum);
+                sum = fmaf(float(q[4 * j + 2]), xv[j].z, sum);
+                sum = fmaf(float(q[4 * j + 3]), xv[j].w, sum);
+            }
+            acc[h] = fmaf(d, sum, acc[h]);
+        }
+    }
+    __shared__ float sh[4][8];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float v = acc[h];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) sh[h][w] = v;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float v = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v += sh[tid][i];
+        y[size_t(t) * 4 + tid] = v;
+    }
+}
+
 bool Gpu::Impl::q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T) {
     HcClock& hk = g_hc_clock;
     const Cfg& cc = c;
@@ -446,7 +493,14 @@ bool Gpu::Impl::q4e_hc_read_pf(const Layer::Hc& m, const float* st, int T) {
     hk.mark(s);
     ops::hc_gate_mix_rows(qpf.xn, qpf.gate, qpf.mixed, hc, e, T, inv_hc, s);
     hk.mark(s);
-    if (m.inject.p && !q4e_mm(m.inject, qpf.xn, pitch, qpf.inj, hc, hc, pitch, T)) return false;
+    if (m.inject.p) {
+        if (hc == 4 && m.inject.type == uint32_t(Type::Q8_0) && (pitch & 31) == 0 && (pitch & 3) == 0) {
+            hc_inject_q8_k<<<unsigned(T), 256, 0, s>>>(static_cast<const uint8_t*>(m.inject.p), qpf.xn, pitch, qpf.inj, pitch, T);
+            if (cudaGetLastError() != cudaSuccess) return false;
+        } else if (!q4e_mm(m.inject, qpf.xn, pitch, qpf.inj, hc, hc, pitch, T)) {
+            return false;
+        }
+    }
     hk.mark(s);
     return true;
 }
