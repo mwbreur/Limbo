@@ -1050,7 +1050,9 @@ void Gpu::Impl::q4e_fill_loop() {
 }
 
 void Gpu::Impl::q4e_cache_decay() {
-    for (float& h : q.eheat) h *= q.decay;
+    static const float dec = std::getenv("LIMBO_Q4E_DECAY") ? std::clamp(float(std::atof(std::getenv("LIMBO_Q4E_DECAY"))), 0.5f, 0.9999f) : 0.0f;
+    const float k = dec > 0.0f ? dec : q.decay;
+    for (float& h : q.eheat) h *= k;
     // promotions a token (one in flight a layer): each is ~2 blobs over the bus, off the step's stream
     static const int per_token = std::getenv("LIMBO_Q4E_PROMOTE") ? std::max(0, std::atoi(std::getenv("LIMBO_Q4E_PROMOTE"))) : 48;
     q.pr_budget = per_token;
@@ -1226,7 +1228,8 @@ void Gpu::Impl::q4e_cache_admit(int l, const int32_t* sel, const int32_t* dslot,
             int vs = s.used < s.n_slots ? s.used++ : coldest_slot();
             int32_t v = vs >= 0 ? s.expert_of[size_t(vs)] : -1;
             (void)rt;
-            if (v >= 0 && !(heat[static_cast<uint32_t>(e)] > heat[static_cast<uint32_t>(v)] + 0.5f)) vs = -1;
+            static const float hyst = std::getenv("LIMBO_Q4E_HYST") ? std::max(0.0f, float(std::atof(std::getenv("LIMBO_Q4E_HYST")))) : 0.5f;
+            if (v >= 0 && !(heat[static_cast<uint32_t>(e)] > heat[static_cast<uint32_t>(v)] + hyst)) vs = -1;
             if (vs >= 0 && q4e_swap(l, e, vs, false)) {
                 (void)cudaEventRecord(qq.pr_ev[size_t(l)], qq.cstream);
                 --qq.pr_budget;
