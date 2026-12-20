@@ -721,6 +721,56 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
     if (plog) cudaEventRecord(ev_at(kSt), qq.cstream);
     if (!q4e_stage_layer(0, 0)) return false;
     if (plog) cudaEventRecord(ev_at(kSt + 1), qq.cstream);
+    // Per-layer bulk H2D staging for spilled host-tier Q8 KV pages during prefill:
+    // eliminates repeated PCIe reads across micro-batches / queries inside qsa::attention_rows.
+    struct HostKvStage {
+        int8_t* kq = nullptr;
+        int8_t* vq = nullptr;
+        uint16_t* ks = nullptr;
+        uint16_t* vs = nullptr;
+        int cap_pages = 0;
+        bool ensure(int need, uint64_t pk, uint64_t pv, uint64_t pks, uint64_t pvs) {
+            if (need <= cap_pages && kq) return true;
+            release();
+            const int alloc_p = std::max(need, 64);
+            if (cudaMalloc(&kq, pk * uint64_t(alloc_p)) != cudaSuccess ||
+                cudaMalloc(&vq, pv * uint64_t(alloc_p)) != cudaSuccess ||
+                cudaMalloc(&ks, pks * uint64_t(alloc_p)) != cudaSuccess ||
+                cudaMalloc(&vs, pvs * uint64_t(alloc_p)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                release();
+                return false;
+            }
+            cap_pages = alloc_p;
+            return true;
+        }
+        void release() {
+            if (kq) cudaFree(kq);
+            if (vq) cudaFree(vq);
+            if (ks) cudaFree(ks);
+            if (vs) cudaFree(vs);
+            kq = vq = nullptr;
+            ks = vs = nullptr;
+            cap_pages = 0;
+        }
+        ~HostKvStage() { if (kq) { (void)cudaStreamSynchronize(st); release(); } }
+        cudaStream_t st = nullptr;
+    } hstage;
+    hstage.st = s;
+    const int kMaxStagePages = 160;   // cap ~42 MiB VRAM so we never eat into headroom
+    int need_hpages = 0;
+    if (I.kv.resident_pages > 0 && I.kv.fmt == KvFormat::Q8 && I.pool) {
+        const auto& tab = I.pool->table(I.st.cur);
+        const int max_c = std::min(int(tab.size()), (pos0 + n + kv::kPagePositions - 1) / kv::kPagePositions);
+        for (int c_idx = 0; c_idx < max_c; ++c_idx) {
+            const int pg = tab[size_t(c_idx)];
+            if (pg >= I.kv.resident_pages)
+                need_hpages = std::max(need_hpages, pg - I.kv.resident_pages + 1);
+        }
+    }
+    const KvPlanes one_pg = kv_planes(KvFormat::Q8, 256, 256, cc.n_head_kv, cc.hd);
+    const bool can_stage = (need_hpages > 0 && need_hpages <= kMaxStagePages &&
+                            hstage.ensure(need_hpages, one_pg.k, one_pg.v, one_pg.ks, one_pg.vs));
     for (int l = 0; l < nl; ++l) {
         Layer& y = L[size_t(l)];
         const int b = l & 1;
@@ -741,6 +791,16 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
             }
         }
         if (plog) cudaEventRecord(ev_at(kC + 2 * size_t(l)), s);
+        bool layer_staged = false;
+        if (can_stage && y.full && I.kv.hkq[size_t(l)]) {
+            const size_t Ls = size_t(l);
+            const uint64_t np = uint64_t(need_hpages);
+            layer_staged =
+                cudaMemcpyAsync(hstage.kq, I.kv.hkq[Ls], one_pg.k * np, cudaMemcpyDefault, s) == cudaSuccess &&
+                cudaMemcpyAsync(hstage.vq, I.kv.hvq[Ls], one_pg.v * np, cudaMemcpyDefault, s) == cudaSuccess &&
+                cudaMemcpyAsync(hstage.ks, I.kv.hks[Ls], one_pg.ks * np, cudaMemcpyDefault, s) == cudaSuccess &&
+                cudaMemcpyAsync(hstage.vs, I.kv.hvs[Ls], one_pg.vs * np, cudaMemcpyDefault, s) == cudaSuccess;
+        }
         for (int mb = 0, b0 = 0; b0 < n; ++mb, b0 += kQ4eMb) {
             const int T = std::min(kQ4eMb, n - b0);
             float* st = qpf.st + size_t(b0) * pitch;
@@ -813,7 +873,10 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                         const int rows = std::min(kWin, (total - k0 + 63) / 64 * 64);
                         ops::kv_expand_window(I.kv.kq[L], I.kv.ks[L], I.kv.vq[L], I.kv.vs[L], reinterpret_cast<__half*>(qpf.kwin),
                                               reinterpret_cast<__half*>(qpf.vwin), k0, rows, total, cc.n_head_kv, kWin, s, pt,
-                                              I.kv.resident_pages, I.kv.hkq[L], I.kv.hks[L], I.kv.hvq[L], I.kv.hvs[L]);
+                                              I.kv.resident_pages, layer_staged ? hstage.kq : I.kv.hkq[L],
+                                              layer_staged ? hstage.ks : I.kv.hks[L],
+                                              layer_staged ? hstage.vq : I.kv.hvq[L],
+                                              layer_staged ? hstage.vs : I.kv.hvs[L]);
                         const int flags = (k0 == 0 ? 1 : 0) | (k0 + kWin >= total ? 2 : 0);
                         ops::attention_rows_window(qpf.qbuf, reinterpret_cast<const __half*>(qpf.kwin), reinterpret_cast<const __half*>(qpf.vwin),
                                                    qpf.qfull, qpf.attn, pos0 + b0, nd, k0, rows, kWin, cc.n_head, cc.n_head_kv, cc.hd,
@@ -832,8 +895,10 @@ bool Gpu::Impl::prefill_q4e(const int32_t* tokens, int n, int pos0, const int32_
                                              pv + g0, pt, 0, G, kp, n_top, cc.n_head, cc.n_head_kv, attn_scale, s,
                                              q8 ? I.kv.kq[L] : nullptr, q8 ? I.kv.ks[L] : nullptr, q8 ? I.kv.vq[L] : nullptr,
                                              q8 ? I.kv.vs[L] : nullptr, q8 ? I.kv.resident_pages : 0,
-                                             q8 ? I.kv.hkq[L] : nullptr, q8 ? I.kv.hks[L] : nullptr,
-                                             q8 ? I.kv.hvq[L] : nullptr, q8 ? I.kv.hvs[L] : nullptr))
+                                             q8 ? (layer_staged ? hstage.kq : I.kv.hkq[L]) : nullptr,
+                                             q8 ? (layer_staged ? hstage.ks : I.kv.hks[L]) : nullptr,
+                                             q8 ? (layer_staged ? hstage.vq : I.kv.hvq[L]) : nullptr,
+                                             q8 ? (layer_staged ? hstage.vs : I.kv.hvs[L]) : nullptr))
                         return false;
                 }
                 fmark(3);
