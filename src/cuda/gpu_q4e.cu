@@ -2294,15 +2294,13 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
     // percentage that counted nothing (q4e_moe_rows did not add to cache_hits).
     Q4eClock& ck = Q4eClock::get();
     const auto t_wall = std::chrono::steady_clock::now();
-    uint64_t h0 = 0, l0 = 0, r0 = 0, f0 = 0;
+    uint64_t r0 = 0, f0 = 0;
     if (ck.on) {
         ck.begin_token();
         rusage ru{};
         getrusage(RUSAGE_SELF, &ru);
         ck.maj = ru.ru_majflt;
         ck.minf = ru.ru_minflt;
-        h0 = qq.cache_hits;
-        l0 = qq.cache_lookups;
         r0 = qq.miss_ram;
         f0 = qq.miss_file;
     }
@@ -2429,7 +2427,7 @@ bool Gpu::Impl::step_q4e_rows(const int32_t* tokens, int T, int pos0, bool write
         std::snprintf(what, sizeof what, "w%d", T);
         ck.end_token(cc.n_layer_main,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall).count(), what,
-                     pos0, qq.cache_hits - h0, qq.cache_lookups - l0, qq.miss_ram - r0, qq.miss_file - f0);
+                     pos0, qq.cache_hits, qq.cache_lookups, qq.miss_ram - r0, qq.miss_file - f0);
     }
     if (write_back) I.df_ingest(0, 0, T, pos0);  // a window that is not written back is ingested by commit(n), for the rows it keeps
     return cudaGetLastError() == cudaSuccess;
