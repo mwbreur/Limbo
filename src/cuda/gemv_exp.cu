@@ -37,12 +37,17 @@ namespace limbo::cuda {
 
 namespace {
 
+constexpr uint32_t kIQ2_XXS = static_cast<uint32_t>(Type::IQ2_XXS);
+constexpr uint32_t kIQ2_XS = static_cast<uint32_t>(Type::IQ2_XS);
 constexpr uint32_t kIQ2_S = static_cast<uint32_t>(Type::IQ2_S);
 constexpr uint32_t kIQ3_S = static_cast<uint32_t>(Type::IQ3_S);
 constexpr uint32_t kNVFP4 = static_cast<uint32_t>(Type::NVFP4);
 
 __device__ uint64_t d_g2[1024];
 __device__ uint32_t d_g3[512];
+__device__ uint64_t d_g2xxs[256];
+__device__ uint64_t d_g2xs[512];
+__device__ uint8_t d_ksigns_e[128];
 bool g_exp_ready = false;
 
 // Four sign bits (the low nibble of s4) as bytes 0/1: bit i lands in byte i.
@@ -474,12 +479,156 @@ __global__ void __launch_bounds__(256, EXP_DN_BLK)
     }
 }
 
+// ---- IQ2_XXS & IQ2_XS gate/up + down ----------------------------------------------------------------------
+__device__ __forceinline__ float decode_dot_iq2xxs(const uint8_t* sb, int ib32, int l, const uint64_t* s_g,
+                                                   const uint8_t* s_ks, const uint4* s_sg,
+                                                   const float4& x0, const float4& x1) {
+    const float d = h2f_u16(sb);
+    const uint8_t* qs = sb + 2 + ib32 * 8;
+    const uint32_t idx_word = *reinterpret_cast<const uint16_t*>(qs) |
+                              (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(qs + 2)) << 16);
+    const uint32_t sign_word = *reinterpret_cast<const uint16_t*>(qs + 4) |
+                               (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(qs + 6)) << 16);
+    const uint32_t sg = s_ks[(sign_word >> (7 * l)) & 127u];
+    const uint2 g = reinterpret_cast<const uint2*>(s_g)[(idx_word >> (8 * l)) & 0xffu];
+    const uint4 m = s_sg[sg];
+    const uint32_t w0 = (g.x ^ m.z) + m.x, w1 = (g.y ^ m.w) + m.y;
+    float p = dot4(w0, x0, 0.f);
+    p = dot4(w1, x1, p);
+    const float db = d * (0.5f + static_cast<float>(sign_word >> 28)) * 0.25f;
+    return db * p;
+}
+
+__device__ __forceinline__ float decode_dot_iq2xs(const uint8_t* sb, int ib32, int l, const uint64_t* s_g,
+                                                  const uint8_t* s_ks, const uint4* s_sg,
+                                                  const float4& x0, const float4& x1) {
+    const float d = h2f_u16(sb);
+    const uint32_t q = *reinterpret_cast<const uint16_t*>(sb + 2 + 2 * (4 * ib32 + l));
+    const uint32_t scb = sb[66 + ib32];
+    const uint32_t sg = s_ks[q >> 9];
+    const uint2 g = reinterpret_cast<const uint2*>(s_g)[q & 511u];
+    const uint4 m = s_sg[sg];
+    const uint32_t w0 = (g.x ^ m.z) + m.x, w1 = (g.y ^ m.w) + m.y;
+    float p = dot4(w0, x0, 0.f);
+    p = dot4(w1, x1, p);
+    const float db = d * (0.5f + static_cast<float>((l >> 1) ? (scb >> 4) : (scb & 0xfu))) * 0.25f;
+    return db * p;
+}
+
+template <bool XS, int RPW>
+__global__ void __launch_bounds__(256, EXP_GU_BLK)
+    gate_up_iq2x_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, uint64_t expert_bytes,
+                        const int32_t* __restrict__ ids, const float* __restrict__ x, float* __restrict__ h, int n_out,
+                        int n_sel, int slots_per_row, int x_stride) {
+    constexpr int NSB = 8, BS = XS ? 74 : 66, RB = NSB * BS, GN = XS ? 512 : 256;
+    __shared__ uint64_t s_g[GN];
+    __shared__ uint8_t s_ks[128];
+    __shared__ uint4 s_sg[256];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int ib32 = lane >> 2, l = lane & 3;
+
+    float4 xr[NSB][2];
+    int xrow = -1;
+    for (int i = threadIdx.x; i < GN; i += blockDim.x) s_g[i] = XS ? d_g2xs[i] : d_g2xxs[i];
+    if (threadIdx.x < 128) s_ks[threadIdx.x] = d_ksigns_e[threadIdx.x];
+    fill_sign_table(s_sg);
+    __syncthreads();
+
+    const int chunks = n_out / (8 * RPW);
+    for (int item = blockIdx.x; item < chunks * n_sel; item += gridDim.x) {
+        const int slot = item / chunks, chunk = item - slot * chunks;
+        const int sid = ids[slot];
+        if (sid < 0) continue;
+        const uint64_t eoff = static_cast<uint64_t>(sid) * expert_bytes;
+        const int row0 = (chunk * 8 + warp) * RPW;
+        const int want = slots_per_row > 0 ? slot / slots_per_row : 0;
+        if (want != xrow) {
+            xrow = want;
+            const float* xp = x + static_cast<int64_t>(want) * x_stride;
+#pragma unroll
+            for (int s = 0; s < NSB; ++s) {
+                xr[s][0] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8));
+                xr[s][1] = __ldg(reinterpret_cast<const float4*>(xp + s * 256 + lane * 8 + 4));
+            }
+        }
+        float acc[2 * RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                const uint8_t* wr = (z ? Wu : Wg) + eoff + static_cast<uint64_t>(row0 + r) * RB;
+                float a = 0.f;
+#pragma unroll
+                for (int s = 0; s < NSB; ++s) {
+                    if constexpr (XS) a += decode_dot_iq2xs(wr + s * BS, ib32, l, s_g, s_ks, s_sg, xr[s][0], xr[s][1]);
+                    else              a += decode_dot_iq2xxs(wr + s * BS, ib32, l, s_g, s_ks, s_sg, xr[s][0], xr[s][1]);
+                }
+                acc[2 * r + z] = a;
+            }
+        }
+        const float v = rscatter<2 * RPW, 16>(acc, lane);
+        constexpr int G = 32 / (2 * RPW);
+        const float other = __shfl_down_sync(0xffffffffu, v, G);
+        if (lane % (2 * G) == 0) h[static_cast<int64_t>(slot) * n_out + row0 + lane / (2 * G)] = silu_e(v) * other;
+    }
+}
+
+template <bool XS, int RPW>
+__global__ void __launch_bounds__(256, EXP_DN_BLK)
+    down_iq2x_kernel(const uint8_t* __restrict__ Wd, uint64_t expert_bytes, const int32_t* __restrict__ ids,
+                     const float* __restrict__ h, float* __restrict__ y, int n_out, int n_sel) {
+    constexpr int NSB = 2, BS = XS ? 74 : 66, RB = NSB * BS, GN = XS ? 512 : 256;
+    __shared__ uint64_t s_g[GN];
+    __shared__ uint8_t s_ks[128];
+    __shared__ uint4 s_sg[256];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int ib32 = lane >> 2, l = lane & 3;
+    for (int i = threadIdx.x; i < GN; i += blockDim.x) s_g[i] = XS ? d_g2xs[i] : d_g2xxs[i];
+    if (threadIdx.x < 128) s_ks[threadIdx.x] = d_ksigns_e[threadIdx.x];
+    fill_sign_table(s_sg);
+    __syncthreads();
+
+    const int chunks = n_out / (8 * RPW);
+    for (int item = blockIdx.x; item < chunks * n_sel; item += gridDim.x) {
+        const int slot = item / chunks, chunk = item - slot * chunks;
+        const int sid = ids[slot];
+        if (sid < 0) continue;
+        const uint8_t* wbase = Wd + static_cast<uint64_t>(sid) * expert_bytes;
+        const float* hx = h + static_cast<int64_t>(slot) * 512;
+        float4 xr[NSB][2];
+#pragma unroll
+        for (int s = 0; s < NSB; ++s) {
+            xr[s][0] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8);
+            xr[s][1] = *reinterpret_cast<const float4*>(hx + s * 256 + lane * 8 + 4);
+        }
+        const int row0 = (chunk * 8 + warp) * RPW;
+        float acc[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const uint8_t* wr = wbase + static_cast<uint64_t>(row0 + r) * RB;
+            float a = 0.f;
+#pragma unroll
+            for (int s = 0; s < NSB; ++s) {
+                if constexpr (XS) a += decode_dot_iq2xs(wr + s * BS, ib32, l, s_g, s_ks, s_sg, xr[s][0], xr[s][1]);
+                else              a += decode_dot_iq2xxs(wr + s * BS, ib32, l, s_g, s_ks, s_sg, xr[s][0], xr[s][1]);
+            }
+            acc[r] = a;
+        }
+        const float v = rscatter<RPW, 16>(acc, lane);
+        constexpr int G = 32 / RPW;
+        if (lane % G == 0) y[static_cast<int64_t>(slot) * n_out + row0 + lane / G] = v;
+    }
+}
+
 }  // namespace
 
 bool exp_init(std::string* err) {
     if (g_exp_ready) return true;
     cudaError_t e = cudaMemcpyToSymbol(d_g2, quants::kIq2sGrid, sizeof(uint64_t) * 1024);
     if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_g3, quants::kIq3sGrid, sizeof(uint32_t) * 512);
+    if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_g2xxs, quants::kIq2xxsGrid, sizeof(uint64_t) * 256);
+    if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_g2xs, quants::kIq2xsGrid, sizeof(uint64_t) * 512);
+    if (e == cudaSuccess) e = cudaMemcpyToSymbol(d_ksigns_e, quants::kSignsIq2xs, sizeof(uint8_t) * 128);
     if (e != cudaSuccess) {
         if (err) *err = std::string("exp_init: ") + cudaGetErrorString(e);
         return false;
@@ -519,6 +668,16 @@ bool gemv_experts_gate_up(uint32_t type, const void* Wg, const void* Wu, uint64_
                                                        ids, x, h, n_out, n_sel, slots_per_row, x_stride);
         return cudaGetLastError() == cudaSuccess;
     }
+    if (type == kIQ2_XXS) {
+        gate_up_iq2x_kernel<false, RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
+                                                               ids, x, h, n_out, n_sel, slots_per_row, x_stride);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (type == kIQ2_XS) {
+        gate_up_iq2x_kernel<true, RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu), expert_bytes,
+                                                              ids, x, h, n_out, n_sel, slots_per_row, x_stride);
+        return cudaGetLastError() == cudaSuccess;
+    }
     return false;
 }
 
@@ -541,6 +700,14 @@ bool gemv_experts_down_fast(uint32_t type, const void* W, uint64_t expert_bytes,
     }
     if (type == kIQ2_S) {
         down_iq2s_kernel<RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (type == kIQ2_XXS) {
+        down_iq2x_kernel<false, RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (type == kIQ2_XS) {
+        down_iq2x_kernel<true, RPW><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(W), expert_bytes, ids, h, y, n_out, n_sel);
         return cudaGetLastError() == cudaSuccess;
     }
     return false;
