@@ -432,7 +432,7 @@ def sandbox_command(dream: Path, home: Path, agent: Path, entry: Path, sockdir: 
     return ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
             "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/home/dreamer", "--setenv", "LANG", "C.UTF-8",
             "--setenv", "DD_MAX_TURNS", str(turns),
-            "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
             "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home",
             "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
             "--bind", str(dream), "/dream", "--bind", str(home), "/home/dreamer/ariadne",
