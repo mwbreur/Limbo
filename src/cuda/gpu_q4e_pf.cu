@@ -42,12 +42,13 @@ namespace {
 // y[t][n] = W[n] . x[t], W BF16 [n_out][n_in]: a block is 64 outputs x 64 rows, k in slabs of 32 through shared memory,
 // each thread 4 x 4 outputs.
 __global__ void __launch_bounds__(256) bf16_gemm_k(const uint16_t* __restrict__ W, const float* __restrict__ x, int xs,
-                                                   float* __restrict__ y, int ys, int n_out, int n_in, int T) {
+                                                   float* __restrict__ y, int ys, int n_out, int n_in, int T, int k_per) {
     __shared__ float sw[32][65], sx[32][65];
     const int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64, tid = threadIdx.x;
+    const int k_beg = blockIdx.z * k_per, k_end = min(n_in, k_beg + k_per);
     const int tn = (tid & 15) * 4, tt = (tid >> 4) * 4;
     float acc[4][4] = {};
-    for (int k0 = 0; k0 < n_in; k0 += 32) {
+    for (int k0 = k_beg; k0 < k_end; k0 += 32) {
         for (int i = tid; i < 64 * 32; i += 256) {
             const int r = i / 32, c = i % 32, n = n0 + r, k = k0 + c, t = t0 + r;
             sw[c][r] = n < n_out && k < n_in ? __uint_as_float(uint32_t(W[size_t(n) * n_in + k]) << 16) : 0.f;
@@ -69,13 +70,14 @@ __global__ void __launch_bounds__(256) bf16_gemm_k(const uint16_t* __restrict__ 
         }
         __syncthreads();
     }
+    float* yo = y + size_t(blockIdx.z) * size_t(T) * size_t(ys);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int t = t0 + tt + j;
         if (t >= T) continue;
 #pragma unroll
         for (int i = 0; i < 4; ++i)
-            if (n0 + tn + i < n_out) y[size_t(t) * ys + n0 + tn + i] = acc[j][i];
+            if (n0 + tn + i < n_out) yo[size_t(t) * ys + n0 + tn + i] = acc[j][i];
     }
 }
 
@@ -343,8 +345,15 @@ bool Gpu::Impl::q4e_mm(const W& w, const float* x, int xs, float* y, int ys, int
         return cudaGetLastError() == cudaSuccess;
     }
     if (w.type == uint32_t(Type::BF16)) {
-        bf16_gemm_k<<<dim3(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64)), 256, 0, s>>>(
-            reinterpret_cast<const uint16_t*>(w.p), x, xs, y, ys, n_out, n_in, T);
+        const int splits = n_out <= 512 && n_in >= 2048 && n_in % 32 == 0 && qpf.splitk ? kSplitK : 1;
+        const int k_per = splits == 1 ? n_in : (n_in / 32 + splits - 1) / splits * 32;
+        const dim3 g(unsigned((n_out + 63) / 64), unsigned((T + 63) / 64), unsigned(splits));
+        if (splits == 1) {
+            bf16_gemm_k<<<g, 256, 0, s>>>(reinterpret_cast<const uint16_t*>(w.p), x, xs, y, ys, n_out, n_in, T, k_per);
+        } else {
+            bf16_gemm_k<<<g, 256, 0, s>>>(reinterpret_cast<const uint16_t*>(w.p), x, xs, qpf.splitk, n_out, n_out, n_in, T, k_per);
+            splitk_sum_k<<<dim3(unsigned((n_out + 255) / 256), unsigned(T)), 256, 0, s>>>(qpf.splitk, y, ys, n_out, T, splits);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
     if (w.type == uint32_t(Type::F32) && n_in % 256 == 0 && xs == n_in && ys == n_out)
