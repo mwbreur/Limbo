@@ -64,6 +64,11 @@ public:
     // Positions the slot can still hold from position `at` on: the pages it has in a row from the start and the free ones.
     int room(int slot, int at) const;
 
+    // Active-tip promotion for host-paged KV: if `slot`'s chunk `c` sits on a host page (>= res_pages),
+    // find the lowest-index unshared VRAM page (< res_pages) held by `slot` below `keep_below_chunk`,
+    // emit a D2H copy {dst=host_pg, src=vram_pg} to spill the cold chunk, and assign the VRAM page to `c`.
+    bool promote_chunk(int slot, int c, int res_pages, int keep_below_chunk, PageCopy* copy_out);
+
     // Consistency check for tests: every page's count equals its holders and the free list is exactly the unheld pages.
     bool consistent() const;
 

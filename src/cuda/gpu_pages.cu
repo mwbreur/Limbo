@@ -60,6 +60,17 @@ bool Gpu::Impl::pages_for(int lo, int hi) {
     std::vector<kv::PageCopy> cp;
     const bool ok = pool->write(st.cur, lo, hi, &cp);
     for (const kv::PageCopy& x : cp) page_copy(x.dst, x.src);
+    // Host-paged KV active-tip eviction: keep newly written chunks in VRAM by spilling the
+    // oldest unshared cold VRAM page D2H to the host page that write() just handed out.
+    if (ok && kv.resident_pages > 0 && kv.resident_pages < pool->pages() && hi > lo) {
+        const int c0 = lo / kv::kPagePositions, c1 = (hi - 1) / kv::kPagePositions;
+        for (int c = c0; c <= c1; ++c) {
+            // Only promote when starting a fresh chunk (avoid clobbering already-written tokens in c).
+            if (lo > c * kv::kPagePositions) continue;
+            kv::PageCopy ev;
+            if (pool->promote_chunk(st.cur, c, kv.resident_pages, c0, &ev)) page_copy(ev.dst, ev.src);
+        }
+    }
     return sync_pt() && ok;
 }
 

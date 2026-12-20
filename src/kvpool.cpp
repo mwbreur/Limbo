@@ -126,6 +126,29 @@ int PagePool::room(int slot, int at) const {
     return std::min(have + free_pages() * kPagePositions, n_chunks_ * kPagePositions - at);
 }
 
+bool PagePool::promote_chunk(int slot, int c, int res_pages, int keep_below_chunk, PageCopy* copy_out) {
+    if (res_pages <= 0 || res_pages >= pages_ || c < 0 || c >= n_chunks_) return false;
+    std::vector<int32_t>& t = tab_[size_t(slot)];
+    const int hpg = t[size_t(c)];
+    if (hpg < res_pages || refs_[size_t(hpg)] != 1) return false;
+    const int lim = std::min(c, std::max(0, keep_below_chunk));
+    int victim_c = -1;
+    for (int i = 0; i < lim; ++i) {
+        const int pg = t[size_t(i)];
+        if (pg >= 0 && pg < res_pages && refs_[size_t(pg)] == 1) {
+            victim_c = i;
+            break;
+        }
+    }
+    if (victim_c < 0) return false;
+    const int vpg = t[size_t(victim_c)];
+    if (copy_out) *copy_out = {hpg, vpg};
+    t[size_t(victim_c)] = hpg;
+    t[size_t(c)] = vpg;
+    dirty_[size_t(slot)] = 1;
+    return true;
+}
+
 bool PagePool::consistent() const {
     std::vector<int> hold(size_t(pages_), 0);
     for (const auto& t : tab_)
