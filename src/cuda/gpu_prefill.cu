@@ -388,7 +388,7 @@ bool Gpu::prefill(const int32_t* tokens, int n, int pos0, bool head_on_last) {
                     done += T;
                 }
             }
-            if (done > 0) I.q4e_rebalance();
+            if (done > 0 && head_on_last) I.q4e_rebalance();
             tokens += done;
             pos0 += done;
             n -= done;
