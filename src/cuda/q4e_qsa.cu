@@ -319,14 +319,17 @@ __global__ void attn_part_k(const float* q, const __half* kc, const __half* vc, 
         __syncthreads();   // K is read: the buffer takes V
         // cells come in runs of 4 consecutive positions from a multiple of 4 (a block, the plain prefix, the tail),
         // inside one page: a run's V for one dim is 8 bytes
-        if (kq) {   // a Q8 V row is the cell's 256 dims: consecutive threads take consecutive dims of one row
-            for (int idx = threadIdx.x; idx < kSelChunk * kHD; idx += nthr) {
-                const int i = idx / kHD, d = idx % kHD;
-                if (i >= nc) continue;
+        if (kq) {   // vectorized Q8 V load: 8 int8 codes (uint2) + 1 scale per thread -> 8x fewer PCIe/VRAM transactions
+            for (int i = w; i < nc; i += G) {
                 const int enc = spos[i];
                 const bool oh = enc < 0;
                 const int64_t row = oh ? int64_t(-1 - enc) : int64_t(enc);
-                skv[i * kVS + d] = __float2half_rn(float((oh ? hvq : vq)[row * kHD + d]) * __half2float(__ushort_as_half((oh ? hvs : vs)[row * (kHD / 32) + d / 32])));
+                const uint2 raw = *reinterpret_cast<const uint2*>((oh ? hvq : vq) + row * kHD + lane * 8);
+                const float d = __half2float(__ushort_as_half((oh ? hvs : vs)[row * (kHD / 32) + (lane >> 2)]));
+                const int8_t* c8 = reinterpret_cast<const int8_t*>(&raw);
+                __half2* dst = reinterpret_cast<__half2*>(skv + i * kVS + lane * 8);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) dst[j] = __floats2half2_rn(float(c8[2 * j]) * d, float(c8[2 * j + 1]) * d);
             }
         }
         for (int idx = threadIdx.x; !kq && idx < (kSelChunk / 4) * kHD; idx += nthr) {
