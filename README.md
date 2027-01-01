@@ -437,6 +437,10 @@ computational contract.
 
 ---
 
+## Security
+
+Please see [SECURITY.md](SECURITY.md) for private vulnerability reporting and safe-testing guidance.
+
 ## License
 
 Limbo is dual-licensed. Use it under EITHER the **GNU Affero General Public License v3 or later**
